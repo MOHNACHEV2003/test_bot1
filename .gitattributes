@@ -1,0 +1,37 @@
+# По умолчанию: Git сам определяет текстовые файлы и нормализует переносы строк
+* text=auto
+
+# --- Текстовые файлы: всегда LF в репозитории ---
+*.py       text eol=lf
+*.pyi      text eol=lf
+*.toml     text eol=lf
+*.cfg      text eol=lf
+*.ini      text eol=lf
+*.txt      text eol=lf
+*.md       text eol=lf
+*.mdc      text eol=lf
+*.json     text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+*.env      text eol=lf
+*.sh       text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# --- Windows-скрипты: всегда CRLF ---
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# --- Бинарные файлы: не трогать переносы строк ---
+*.db     binary
+*.sqlite binary
+*.sqlite3 binary
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.gif    binary
+*.ico    binary
+*.pdf    binary
+*.zip    binary
+*.gz     binary
