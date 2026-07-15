@@ -1,0 +1,45 @@
+# --- Секреты и окружение ---
+.env
+.env.*
+!.env.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# --- Виртуальное окружение / uv ---
+.venv/
+venv/
+env/
+
+# --- Кэш инструментов ---
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.cache/
+
+# --- База данных (SQLite) ---
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+
+# --- Логи ---
+*.log
+logs/
+
+# --- IDE / редакторы ---
+.vscode/
+.idea/
+*.swp
+
+# --- ОС ---
+.DS_Store
+Thumbs.db
