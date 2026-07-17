@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
+from beartype import beartype
+
+from src.config import get_settings
+from src.db.session import close_db, init_db
+from src.handlers.weight import router as weight_router
+
+logger = logging.getLogger(__name__)
+
+
+@beartype
+async def run_bot() -> None:
+    """Создать бота и диспетчер, подключить роутеры и запустить long polling."""
+    settings = get_settings()
+
+    await init_db(settings.database_url)
+
+    session = AiohttpSession(proxy=settings.proxy_url) if settings.proxy_url else AiohttpSession()
+    bot = Bot(token=settings.bot_token, session=session)
+    dispatcher = Dispatcher()
+    dispatcher.include_router(weight_router)
+
+    try:
+        if settings.proxy_url:
+            logger.info("Бот запускается (polling) через прокси...")
+        else:
+            logger.info("Бот запускается (polling)...")
+        await dispatcher.start_polling(bot)
+    finally:
+        await bot.session.close()
+        await close_db()
+
+
+@beartype
+def main() -> None:
+    """Точка входа: настроить логирование и запустить асинхронный цикл."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    try:
+        asyncio.run(run_bot())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Бот остановлен.")
+
+
+if __name__ == "__main__":
+    main()

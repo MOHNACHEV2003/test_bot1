@@ -1,0 +1,31 @@
+[project]
+name = "tgbot1"
+version = "0.1.0"
+description = "Telegram-бот: трекер питания, тренировок и веса"
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.29.1",
+    "aiohttp-socks>=0.11.0",
+    "aiosqlite>=0.22.1",
+    "apscheduler>=3.11.3",
+    "beartype>=0.22.9",
+    "openai>=2.45.0",
+    "pydantic>=2.13.4",
+    "pydantic-settings>=2.14.2",
+    "python-dotenv>=1.2.2",
+    "sqlalchemy>=2.0.51",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.3.0",
+    "ruff>=0.15.21",
+]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
