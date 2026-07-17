@@ -27,6 +27,10 @@ class User(Base):
     utc_offset_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # True только для владельца бота (telegram_id == ADMIN_TELEGRAM_ID).
     adm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Пока без оплаты: всегда False при создании; позже — логика подписки.
+    subscription_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Баланс в рублях (целое число).
+    balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

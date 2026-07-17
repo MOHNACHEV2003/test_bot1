@@ -57,6 +57,16 @@ async def _ensure_users_schema_columns(connection: AsyncConnection) -> None:
             text("ALTER TABLE users ADD COLUMN adm BOOLEAN NOT NULL DEFAULT 0")
         )
         logger.info("Добавлена колонка users.adm")
+    if "subscription_active" not in columns:
+        await connection.execute(
+            text("ALTER TABLE users ADD COLUMN subscription_active BOOLEAN NOT NULL DEFAULT 0")
+        )
+        logger.info("Добавлена колонка users.subscription_active")
+    if "balance" not in columns:
+        await connection.execute(
+            text("ALTER TABLE users ADD COLUMN balance INTEGER NOT NULL DEFAULT 0")
+        )
+        logger.info("Добавлена колонка users.balance")
 
 
 @beartype
