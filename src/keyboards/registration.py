@@ -39,6 +39,12 @@ class RegTzCb(CallbackData, prefix="reg_tz"):
     offset_min: int
 
 
+class RegCleanupCb(CallbackData, prefix="reg_clean"):
+    """Callback: удалить или оставить историю чата выше приветствия."""
+
+    action: str  # "delete" | "keep"
+
+
 @beartype
 def register_reply_keyboard() -> ReplyKeyboardMarkup:
     """Клавиатура со стартовой кнопкой регистрации."""
@@ -118,3 +124,24 @@ def timezone_inline_keyboard() -> InlineKeyboardMarkup:
     if row:
         rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@beartype
+def cleanup_choice_inline_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки: удалить историю выше или оставить."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ Удалить диалог выше",
+                    callback_data=RegCleanupCb(action="delete").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ Оставить диалог",
+                    callback_data=RegCleanupCb(action="keep").pack(),
+                )
+            ],
+        ]
+    )

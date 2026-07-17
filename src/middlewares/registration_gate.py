@@ -9,6 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, TelegramObject
 from beartype import beartype
 
+from src.admin import is_admin_telegram_id
 from src.db.repository import get_user_by_telegram_id
 from src.db.session import get_session_factory
 from src.handlers.registration import RegistrationStates
@@ -17,9 +18,16 @@ from src.keyboards.registration import REGISTER_BUTTON_TEXT
 logger = logging.getLogger(__name__)
 
 _GATE_HINT = "Сначала /start и регистрация."
+_ADMIN_ONLY_HINT = "Команда только для администратора."
 
 # Префиксы CallbackData регистрации (см. keyboards/registration.py)
-_REG_CALLBACK_PREFIXES: tuple[str, ...] = ("reg_sex", "reg_life", "reg_goal", "reg_tz")
+_REG_CALLBACK_PREFIXES: tuple[str, ...] = (
+    "reg_sex",
+    "reg_life",
+    "reg_goal",
+    "reg_tz",
+    "reg_clean",
+)
 
 
 @beartype
@@ -62,8 +70,9 @@ async def _is_allowed_for_guest(
     *,
     event: Message | CallbackQuery,
     raw_state: str | None,
+    telegram_id: int,
 ) -> bool:
-    """Разрешён ли апдейт незарегистрированному (регистрация + /reset)."""
+    """Разрешён ли апдейт незарегистрированному (регистрация; /reset — только админ)."""
     if _is_registration_fsm(raw_state):
         return True
 
@@ -72,11 +81,12 @@ async def _is_allowed_for_guest(
         if text is None:
             return False
         command = _command_name(text)
-        if command in {"start", "reset"}:
+        if command == "start":
             return True
+        if command == "reset":
+            return is_admin_telegram_id(telegram_id)
         return text == REGISTER_BUTTON_TEXT
 
-    # CallbackQuery: только кнопки регистрации
     return _is_registration_callback(event.data)
 
 
@@ -86,12 +96,20 @@ async def _reply_gate_hint(event: Message | CallbackQuery) -> None:
     if isinstance(event, Message):
         await event.answer(_GATE_HINT)
         return
-
     await event.answer(_GATE_HINT, show_alert=True)
 
 
+@beartype
+async def _reply_admin_only(event: Message | CallbackQuery) -> None:
+    """Сообщить, что команда только для администратора."""
+    if isinstance(event, Message):
+        await event.answer(_ADMIN_ONLY_HINT)
+        return
+    await event.answer(_ADMIN_ONLY_HINT, show_alert=True)
+
+
 class RegistrationGateMiddleware(BaseMiddleware):
-    """Блокировать всё, кроме регистрации и /reset, пока нет записи в users."""
+    """Шлюз: гости — только регистрация; /reset — только админ."""
 
     async def __call__(
         self,
@@ -105,6 +123,11 @@ class RegistrationGateMiddleware(BaseMiddleware):
         from_user = event.from_user
         if from_user is None:
             return await handler(event, data)
+
+        if isinstance(event, Message) and event.text is not None:
+            if _command_name(event.text) == "reset" and not is_admin_telegram_id(from_user.id):
+                await _reply_admin_only(event)
+                return None
 
         try:
             is_registered = await _user_is_registered(from_user.id)
@@ -124,7 +147,11 @@ class RegistrationGateMiddleware(BaseMiddleware):
         if raw_state is None and state is not None:
             raw_state = await state.get_state()
 
-        if await _is_allowed_for_guest(event=event, raw_state=raw_state):
+        if await _is_allowed_for_guest(
+            event=event,
+            raw_state=raw_state,
+            telegram_id=from_user.id,
+        ):
             return await handler(event, data)
 
         logger.info(

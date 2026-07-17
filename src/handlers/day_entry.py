@@ -48,8 +48,9 @@ _CUSTOM_MONTH_KEY = "custom_month"
 
 _METRICS_HELP = (
     "Введите данные через / (пусто или «-» = нет данных):\n"
-    "вес/белки/жиры/углеводы/ккал\n"
-    "Пример: 70.2/119/99/186/2292"
+    "вес/белки/жиры/углеводы\n"
+    "Пример: 70.2/119/99/186\n"
+    "Ккал считаются сами: белки×4 + углеводы×4 + жиры×9."
 )
 
 
@@ -177,7 +178,7 @@ async def _finish_date_selection(
     offset_minutes: int,
     chosen: date,
 ) -> None:
-    """Сохранить дату в FSM и попросить ввести вес/БЖУ/ккал."""
+    """Сохранить дату в FSM и попросить ввести вес и БЖУ."""
     await state.update_data(
         {
             _ENTRY_DATE_KEY: chosen.isoformat(),
@@ -213,7 +214,7 @@ async def _finish_date_selection(
 @router.message(StateFilter(DayEntryStates.waiting_metrics), F.text)
 @beartype
 async def process_metrics(message: Message, state: FSMContext) -> None:
-    """Принять вес/БЖУ/ккал и сохранить запись на выбранную дату."""
+    """Принять вес и БЖУ, посчитать ккал и сохранить запись на выбранную дату."""
     if message.text is None:
         await message.answer(_METRICS_HELP)
         return
@@ -269,7 +270,6 @@ async def process_metrics(message: Message, state: FSMContext) -> None:
                 proteins=parsed.proteins,
                 fats=parsed.fats,
                 carbs=parsed.carbs,
-                kkals=parsed.kkals,
                 entry_datetime=entry_dt,
             )
     except Exception:
@@ -288,8 +288,10 @@ async def process_metrics(message: Message, state: FSMContext) -> None:
         entry.user_id,
         entry_raw,
     )
+    kkals_text = "—" if entry.kkals is None else str(entry.kkals)
     await message.answer(
         f"Сведения за {format_date_ru(chosen)} приняты.\n"
+        f"Ккал (авто): {kkals_text}\n"
         "Новая запись — /add_date."
     )
 

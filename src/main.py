@@ -12,6 +12,7 @@ from beartype import beartype
 from src.config import get_settings
 from src.db.session import close_db, init_db
 from src.handlers.day_entry import router as day_entry_router
+from src.handlers.main_menu import router as main_menu_router
 from src.handlers.registration import router as registration_router
 from src.handlers.weight import router as weight_router
 from src.middlewares.registration_gate import RegistrationGateMiddleware
@@ -32,7 +33,7 @@ async def run_bot() -> None:
         [
             BotCommand(command="start", description="Старт / регистрация"),
             BotCommand(command="add_date", description="Добавить дату"),
-            BotCommand(command="reset", description="Удалить мой профиль (для тестов)"),
+            BotCommand(command="reset", description="Админ: удалить мой профиль"),
         ]
     )
     # MemoryStorage хранит шаги FSM (регистрация) в памяти процесса
@@ -41,8 +42,9 @@ async def run_bot() -> None:
     registration_gate = RegistrationGateMiddleware()
     dispatcher.message.outer_middleware(registration_gate)
     dispatcher.callback_query.outer_middleware(registration_gate)
-    # Регистрация → выбор даты → weight (catch-all последним)
+    # Регистрация → меню → выбор даты → weight (catch-all последним)
     dispatcher.include_router(registration_router)
+    dispatcher.include_router(main_menu_router)
     dispatcher.include_router(day_entry_router)
     dispatcher.include_router(weight_router)
 

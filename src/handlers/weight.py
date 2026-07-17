@@ -16,9 +16,10 @@ router = Router(name="weight")
 
 _HELP_TEXT = (
     "Чтобы внести питание за день: команда «Добавить дату» (/add_date).\n\n"
-    "Либо старый формат (8 полей через /):\n"
-    "id/user_id/weight/proteins/fats/carbs/kkals/datetime\n"
-    "Пример: 1/-/70.2/119/99/186/2292/11.07.2026"
+    "Либо старый формат (7 полей через /):\n"
+    "id/user_id/weight/proteins/fats/carbs/datetime\n"
+    "Пример: 1/-/70.2/119/99/186/11.07.2026\n"
+    "Ккал считаются сами: белки×4 + углеводы×4 + жиры×9."
 )
 
 
@@ -56,7 +57,6 @@ async def weight_handler(message: Message) -> None:
                 proteins=parsed.proteins,
                 fats=parsed.fats,
                 carbs=parsed.carbs,
-                kkals=parsed.kkals,
                 entry_datetime=parsed.entry_datetime,
             )
     except Exception:

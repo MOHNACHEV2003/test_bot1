@@ -45,14 +45,18 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
 
 
 @beartype
-async def _ensure_users_utc_offset_column(connection: AsyncConnection) -> None:
-    """Добавить users.utc_offset_minutes, если таблица уже была без этой колонки."""
+async def _ensure_users_schema_columns(connection: AsyncConnection) -> None:
+    """Добавить недостающие колонки users для уже существующей SQLite-базы."""
     result = await connection.execute(text("PRAGMA table_info(users)"))
     columns = {row[1] for row in result.fetchall()}
-    if "utc_offset_minutes" in columns:
-        return
-    await connection.execute(text("ALTER TABLE users ADD COLUMN utc_offset_minutes INTEGER"))
-    logger.info("Добавлена колонка users.utc_offset_minutes")
+    if "utc_offset_minutes" not in columns:
+        await connection.execute(text("ALTER TABLE users ADD COLUMN utc_offset_minutes INTEGER"))
+        logger.info("Добавлена колонка users.utc_offset_minutes")
+    if "adm" not in columns:
+        await connection.execute(
+            text("ALTER TABLE users ADD COLUMN adm BOOLEAN NOT NULL DEFAULT 0")
+        )
+        logger.info("Добавлена колонка users.adm")
 
 
 @beartype
@@ -67,7 +71,7 @@ async def init_db(database_url: str) -> None:
     async with _engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
         if database_url.startswith("sqlite"):
-            await _ensure_users_utc_offset_column(connection)
+            await _ensure_users_schema_columns(connection)
 
     logger.info("База данных инициализирована.")
 

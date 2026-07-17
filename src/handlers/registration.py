@@ -15,15 +15,19 @@ from aiogram.types import (
 )
 from beartype import beartype
 
+from src.admin import is_admin_telegram_id
 from src.db.enums import GOAL_LABELS, LIFESTYLE_LABELS, SEX_LABELS, Goal, Lifestyle, Sex
 from src.db.repository import create_user, delete_user_by_telegram_id, get_user_by_telegram_id
 from src.db.session import get_session_factory
+from src.keyboards.main_menu import main_menu_keyboard
 from src.keyboards.registration import (
     REGISTER_BUTTON_TEXT,
+    RegCleanupCb,
     RegGoalCb,
     RegLifestyleCb,
     RegSexCb,
     RegTzCb,
+    cleanup_choice_inline_keyboard,
     goal_inline_keyboard,
     lifestyle_inline_keyboard,
     register_reply_keyboard,
@@ -38,6 +42,10 @@ logger = logging.getLogger(__name__)
 router = Router(name="registration")
 
 _REG_MSG_IDS_KEY = "reg_message_ids"
+_CLEANUP_HINT = (
+    "Вы можете убрать историю сообщений выше, нажав кнопку ниже ⬇️\n\n"
+)
+_GREETING_BODY_KEY = "reg_greeting_body"
 
 
 class RegistrationStates(StatesGroup):
@@ -50,6 +58,7 @@ class RegistrationStates(StatesGroup):
     waiting_lifestyle = State()
     waiting_goal = State()
     waiting_timezone = State()
+    waiting_cleanup_choice = State()
 
 
 @beartype
@@ -86,17 +95,77 @@ async def _answer_and_track(
 
 
 @beartype
-async def _cleanup_registration_messages(bot: Bot, chat_id: int, state: FSMContext) -> None:
-    """Удалить все сообщения диалога регистрации из чата."""
+async def _cleanup_messages_above_greeting(
+    bot: Bot,
+    chat_id: int,
+    state: FSMContext,
+    *,
+    greeting_message_id: int,
+    lookback: int = 150,
+) -> None:
+    """Удалить сообщения выше приветствия (диалог регистрации + недавняя история)."""
     data = await state.get_data()
     raw_ids = data.get(_REG_MSG_IDS_KEY, [])
     ids: list[int] = [item for item in raw_ids if isinstance(item, int)] if isinstance(raw_ids, list) else []
-    for message_id in ids:
+
+    end_id = greeting_message_id - 1
+    if end_id < 1:
+        return
+
+    low = min(ids) if ids else end_id
+    start_id = max(1, min(low, end_id) - lookback)
+    if start_id > end_id:
+        return
+
+    to_delete = list(range(start_id, end_id + 1))
+    chunk_size = 100
+    for offset in range(0, len(to_delete), chunk_size):
+        chunk = to_delete[offset : offset + chunk_size]
         try:
-            await bot.delete_message(chat_id=chat_id, message_id=message_id)
+            await bot.delete_messages(chat_id=chat_id, message_ids=chunk)
         except Exception:
-            # Сообщение могло быть уже удалено или слишком старое — не роняем бота
-            logger.debug("Не удалось удалить message_id=%s chat_id=%s", message_id, chat_id)
+            logger.debug(
+                "Пакетное удаление не удалось chat_id=%s, пробуем по одному (%s шт.)",
+                chat_id,
+                len(chunk),
+            )
+            for message_id in chunk:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=message_id)
+                except Exception:
+                    logger.debug(
+                        "Не удалось удалить message_id=%s chat_id=%s",
+                        message_id,
+                        chat_id,
+                    )
+
+
+@beartype
+def _build_registration_summary(
+    *,
+    name: str,
+    age: int,
+    sex: Sex,
+    weight_kg: float,
+    lifestyle: Lifestyle,
+    goal: Goal,
+    offset_minutes: int,
+    is_admin: bool,
+) -> str:
+    """Собрать текст карточки после регистрации (без подсказки про очистку)."""
+    summary = (
+        "Регистрация завершена!\n\n"
+        f"Имя: {name}\n"
+        f"Возраст: {age}\n"
+        f"Пол: {SEX_LABELS[sex]}\n"
+        f"Вес: {weight_kg} кг\n"
+        f"Образ жизни: {LIFESTYLE_LABELS[lifestyle]}\n"
+        f"Цель: {GOAL_LABELS[goal]}\n"
+        f"Часовой пояс: {format_utc_offset(offset_minutes)}"
+    )
+    if is_admin:
+        summary += "\nРоль: администратор"
+    return summary
 
 
 @router.message(CommandStart())
@@ -114,13 +183,14 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         existing = await get_user_by_telegram_id(session, user.id)
 
     if existing is not None:
-        await message.answer(
-            f"С возвращением, {existing.name}! Вы уже зарегистрированы.\n\n"
+        welcome = f"С возвращением, {existing.name}! Вы уже зарегистрированы.\n\n"
+        welcome += (
             "Чтобы выбрать день для записи питания и тренировок — "
-            "команда «Добавить дату» (/add_date).\n"
-            "Для тестов: /reset — удалить профиль.",
-            reply_markup=ReplyKeyboardRemove(),
+            "команда «Добавить дату» (/add_date)."
         )
+        if is_admin_telegram_id(user.id):
+            welcome += "\nДля тестов: /reset — удалить профиль."
+        await message.answer(welcome, reply_markup=main_menu_keyboard())
         return
 
     await _track_message(state, message.message_id)
@@ -136,11 +206,15 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 @router.message(Command("reset"))
 @beartype
 async def cmd_reset(message: Message, state: FSMContext) -> None:
-    """Удалить свой профиль из БД (удобно для повторной регистрации при тестах)."""
+    """Удалить свой профиль из БД (только администратор)."""
     await state.clear()
     user = message.from_user
     if user is None:
         await message.answer("Не удалось определить пользователя.")
+        return
+
+    if not is_admin_telegram_id(user.id):
+        await message.answer("Команда только для администратора.")
         return
 
     session_factory = get_session_factory()
@@ -179,11 +253,10 @@ async def start_registration(message: Message, state: FSMContext) -> None:
         existing = await get_user_by_telegram_id(session, user.id)
 
     if existing is not None:
-        await message.answer(
-            f"Вы уже зарегистрированы как {existing.name}.\n"
-            "Для тестов: /reset — удалить профиль.",
-            reply_markup=ReplyKeyboardRemove(),
-        )
+        text = f"Вы уже зарегистрированы как {existing.name}."
+        if is_admin_telegram_id(user.id):
+            text += "\nДля тестов: /reset — удалить профиль."
+        await message.answer(text, reply_markup=ReplyKeyboardRemove())
         return
 
     await _track_message(state, message.message_id)
@@ -409,10 +482,10 @@ async def process_timezone(
                 await callback.answer()
                 if msg is not None:
                     await msg.edit_reply_markup(reply_markup=None)
-                    await msg.answer(
-                        f"Вы уже зарегистрированы как {existing.name}.\n"
-                        "Для тестов: /reset — удалить профиль."
-                    )
+                    already = f"Вы уже зарегистрированы как {existing.name}."
+                    if is_admin_telegram_id(user.id):
+                        already += "\nДля тестов: /reset — удалить профиль."
+                    await msg.answer(already)
                 await state.clear()
                 return
 
@@ -451,24 +524,84 @@ async def process_timezone(
         return
 
     chat_id = msg.chat.id
-    await _cleanup_registration_messages(bot, chat_id, state)
-    await state.clear()
+    await _track_message(state, msg.message_id)
 
-    summary = (
-        "Регистрация завершена!\n\n"
-        f"Имя: {saved.name}\n"
-        f"Возраст: {saved.age}\n"
-        f"Пол: {SEX_LABELS[sex]}\n"
-        f"Вес: {saved.weight_kg} кг\n"
-        f"Образ жизни: {LIFESTYLE_LABELS[lifestyle]}\n"
-        f"Цель: {GOAL_LABELS[goal]}\n"
-        f"Часовой пояс: {format_utc_offset(offset)}\n\n"
-        "Чтобы добавить день для записи питания и тренировок — "
-        "откройте меню команд и выберите «Добавить дату» (/add_date).\n"
-        "Для тестов: /reset — удалить профиль."
+    summary_body = _build_registration_summary(
+        name=saved.name,
+        age=saved.age,
+        sex=sex,
+        weight_kg=saved.weight_kg,
+        lifestyle=lifestyle,
+        goal=goal,
+        offset_minutes=offset,
+        is_admin=saved.adm,
     )
-    await bot.send_message(chat_id=chat_id, text=summary)
-    logger.info("Регистрация завершена: user_id=%s telegram_id=%s", saved.id, user.id)
+    await state.update_data({_GREETING_BODY_KEY: summary_body})
+    await state.set_state(RegistrationStates.waiting_cleanup_choice)
+
+    greeting_text = _CLEANUP_HINT + summary_body
+    await bot.send_message(
+        chat_id=chat_id,
+        text=greeting_text,
+        reply_markup=cleanup_choice_inline_keyboard(),
+    )
+    logger.info(
+        "Регистрация завершена: user_id=%s telegram_id=%s adm=%s",
+        saved.id,
+        user.id,
+        saved.adm,
+    )
+
+
+@router.callback_query(
+    StateFilter(RegistrationStates.waiting_cleanup_choice),
+    RegCleanupCb.filter(),
+)
+@beartype
+async def process_cleanup_choice(
+    callback: CallbackQuery,
+    callback_data: RegCleanupCb,
+    state: FSMContext,
+) -> None:
+    """Удалить историю выше приветствия или оставить её."""
+    msg = _callback_message(callback)
+    if msg is None or msg.bot is None:
+        await callback.answer("Сообщение недоступно.", show_alert=True)
+        await state.clear()
+        return
+
+    data = await state.get_data()
+    body_raw = data.get(_GREETING_BODY_KEY)
+    greeting_body = body_raw if isinstance(body_raw, str) else "Регистрация завершена!"
+
+    if callback_data.action == "delete":
+        await _cleanup_messages_above_greeting(
+            msg.bot,
+            msg.chat.id,
+            state,
+            greeting_message_id=msg.message_id,
+        )
+        await callback.answer("История выше удалена.")
+    elif callback_data.action == "keep":
+        await callback.answer("Диалог оставлен.")
+    else:
+        await callback.answer("Неизвестный выбор.", show_alert=True)
+        return
+
+    try:
+        await msg.edit_text(greeting_body, reply_markup=None)
+    except Exception:
+        logger.debug("Не удалось обновить приветствие message_id=%s", msg.message_id)
+        try:
+            await msg.edit_reply_markup(reply_markup=None)
+        except Exception:
+            logger.debug("Не удалось снять кнопки с приветствия message_id=%s", msg.message_id)
+
+    await state.clear()
+    await msg.answer(
+        "Меню бота — кнопками ниже.",
+        reply_markup=main_menu_keyboard(),
+    )
 
 
 @router.message(StateFilter(RegistrationStates))
@@ -492,6 +625,10 @@ async def registration_unexpected_input(message: Message, state: FSMContext) -> 
     elif current == RegistrationStates.waiting_timezone.state:
         await _answer_and_track(
             message, state, "Выберите часовой пояс кнопкой под предыдущим сообщением."
+        )
+    elif current == RegistrationStates.waiting_cleanup_choice.state:
+        await message.answer(
+            "Выберите кнопку под приветствием: удалить диалог выше или оставить."
         )
     elif current == RegistrationStates.waiting_name.state:
         await _answer_and_track(message, state, "Напишите имя текстом (например: Анна).")

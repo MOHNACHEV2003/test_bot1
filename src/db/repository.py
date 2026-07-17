@@ -7,8 +7,10 @@ from beartype import beartype
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.admin import is_admin_telegram_id
 from src.db.enums import Goal, Lifestyle, Sex
 from src.db.models import DailyEntry, User
+from src.parsing.daily_entry import calc_kkals_from_macros
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,7 @@ async def create_user(
     utc_offset_minutes: int,
 ) -> User:
     """Создать профиль пользователя после регистрации."""
+    is_admin = is_admin_telegram_id(telegram_id)
     user = User(
         telegram_id=telegram_id,
         name=name,
@@ -59,6 +62,7 @@ async def create_user(
         lifestyle=lifestyle.value,
         goal=goal.value,
         utc_offset_minutes=utc_offset_minutes,
+        adm=is_admin,
     )
     session.add(user)
     try:
@@ -70,7 +74,7 @@ async def create_user(
         raise
     logger.info(
         "Создан пользователь id=%s telegram_id=%s name=%s age=%s sex=%s weight=%s "
-        "lifestyle=%s goal=%s utc_offset_minutes=%s",
+        "lifestyle=%s goal=%s utc_offset_minutes=%s adm=%s",
         user.id,
         user.telegram_id,
         user.name,
@@ -80,6 +84,7 @@ async def create_user(
         user.lifestyle,
         user.goal,
         user.utc_offset_minutes,
+        user.adm,
     )
     return user
 
@@ -123,10 +128,10 @@ async def save_daily_entry(
     proteins: int | None = None,
     fats: int | None = None,
     carbs: int | None = None,
-    kkals: int | None = None,
     entry_datetime: datetime | None = None,
 ) -> DailyEntry:
-    """Сохранить дневную запись (вес и/или БЖУ/ккал) в базу данных."""
+    """Сохранить дневную запись; ккал считаются из БЖУ автоматически."""
+    kkals = calc_kkals_from_macros(proteins, fats, carbs)
     entry = DailyEntry(
         user_id=user_id,
         weight=weight,
