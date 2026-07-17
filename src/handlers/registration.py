@@ -264,32 +264,14 @@ async def _try_resume_after_edit(message: Message, state: FSMContext) -> bool:
 
 
 @beartype
-async def _cleanup_messages_above_greeting(
-    bot: Bot,
-    chat_id: int,
-    state: FSMContext,
-    *,
-    greeting_message_id: int,
-    lookback: int = 150,
-) -> None:
-    """Удалить сообщения выше приветствия (диалог регистрации + недавняя история)."""
-    data = await state.get_data()
-    raw_ids = data.get(_REG_MSG_IDS_KEY, [])
-    ids: list[int] = [item for item in raw_ids if isinstance(item, int)] if isinstance(raw_ids, list) else []
-
-    end_id = greeting_message_id - 1
-    if end_id < 1:
+async def _delete_message_id_list(bot: Bot, chat_id: int, message_ids: list[int]) -> None:
+    """Удалить список сообщений пакетами (best effort)."""
+    if not message_ids:
         return
-
-    low = min(ids) if ids else end_id
-    start_id = max(1, min(low, end_id) - lookback)
-    if start_id > end_id:
-        return
-
-    to_delete = list(range(start_id, end_id + 1))
+    unique_ids = sorted(set(message_ids))
     chunk_size = 100
-    for offset in range(0, len(to_delete), chunk_size):
-        chunk = to_delete[offset : offset + chunk_size]
+    for offset in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[offset : offset + chunk_size]
         try:
             await bot.delete_messages(chat_id=chat_id, message_ids=chunk)
         except Exception:
@@ -307,6 +289,53 @@ async def _cleanup_messages_above_greeting(
                         message_id,
                         chat_id,
                     )
+
+
+@beartype
+async def _finalize_registration_chat(
+    bot: Bot,
+    chat_id: int,
+    state: FSMContext,
+    *,
+    greeting_message_id: int,
+    delete_above: bool,
+    final_text: str,
+    extra_message_ids: list[int] | None = None,
+) -> None:
+    """Оставить одну карточку с нижним меню; при delete_above — стереть и историю выше."""
+    data = await state.get_data()
+    raw_ids = data.get(_REG_MSG_IDS_KEY, [])
+    tracked: list[int] = (
+        [item for item in raw_ids if isinstance(item, int)] if isinstance(raw_ids, list) else []
+    )
+    if extra_message_ids:
+        tracked.extend(extra_message_ids)
+
+    to_delete: set[int] = set()
+
+    if delete_above:
+        low = min(tracked) if tracked else greeting_message_id
+        start_id = max(1, min(low, greeting_message_id) - 150)
+        for message_id in range(start_id, greeting_message_id):
+            to_delete.add(message_id)
+
+    # Всё после старого приветствия + само старое приветствие (с кнопкой правок)
+    high = max(tracked) if tracked else greeting_message_id
+    high = max(high, greeting_message_id)
+    for message_id in range(greeting_message_id, high + 1):
+        to_delete.add(message_id)
+
+    for message_id in tracked:
+        to_delete.add(message_id)
+
+    await _delete_message_id_list(bot, chat_id, list(to_delete))
+
+    # Одно сообщение = карточка + reply-меню (кубик «скрыть/показать» в клиенте Telegram)
+    await bot.send_message(
+        chat_id=chat_id,
+        text=final_text,
+        reply_markup=main_menu_keyboard(),
+    )
 
 
 @beartype
@@ -886,56 +915,40 @@ async def process_cleanup_choice(
     greeting_message_id = greeting_id if isinstance(greeting_id, int) else msg.message_id
 
     if callback_data.action == "delete":
-        await _cleanup_messages_above_greeting(
-            msg.bot,
-            msg.chat.id,
-            state,
-            greeting_message_id=greeting_message_id,
-        )
-        await callback.answer("История выше удалена.")
+        await callback.answer("Очищаю чат…")
+        delete_above = True
     elif callback_data.action == "keep":
-        await callback.answer("Диалог оставлен.")
+        await callback.answer("Оставляю историю выше, убираю лишние сообщения…")
+        delete_above = False
     else:
         await callback.answer("Неизвестный выбор.", show_alert=True)
         return
 
-    greeting_body = body_raw if isinstance(body_raw, str) else _build_registration_summary(
-        name=saved.name,
-        age=saved.age,
-        sex=sex,
-        weight_kg=saved.weight_kg,
-        lifestyle=lifestyle,
-        goal=goal,
-        offset_minutes=offset,
-        is_admin=saved.adm,
-    )
-
-    # Финальная карточка без предупреждения и без кнопки правок
-    try:
-        await msg.bot.edit_message_text(
-            chat_id=msg.chat.id,
-            message_id=greeting_message_id,
-            text=greeting_body,
-            reply_markup=None,
+    greeting_body = (
+        body_raw
+        if isinstance(body_raw, str)
+        else _build_registration_summary(
+            name=saved.name,
+            age=saved.age,
+            sex=sex,
+            weight_kg=saved.weight_kg,
+            lifestyle=lifestyle,
+            goal=goal,
+            offset_minutes=offset,
+            is_admin=saved.adm,
         )
-    except Exception:
-        logger.debug("Не удалось обновить финальное приветствие id=%s", greeting_message_id)
-
-    # Убрать сообщение выбора очистки
-    try:
-        await msg.delete()
-    except Exception:
-        try:
-            await msg.edit_reply_markup(reply_markup=None)
-        except Exception:
-            logger.debug("Не удалось убрать сообщение очистки")
-
-    await state.clear()
-    await msg.bot.send_message(
-        chat_id=msg.chat.id,
-        text="Меню бота — кнопками ниже.",
-        reply_markup=main_menu_keyboard(),
     )
+
+    await _finalize_registration_chat(
+        msg.bot,
+        msg.chat.id,
+        state,
+        greeting_message_id=greeting_message_id,
+        delete_above=delete_above,
+        final_text=greeting_body,
+        extra_message_ids=[msg.message_id],
+    )
+    await state.clear()
     logger.info(
         "Регистрация завершена: user_id=%s telegram_id=%s adm=%s",
         saved.id,
@@ -967,9 +980,11 @@ async def registration_unexpected_input(message: Message, state: FSMContext) -> 
             message, state, "Выберите часовой пояс кнопкой под предыдущим сообщением."
         )
     elif current == RegistrationStates.waiting_cleanup_choice.state:
-        await message.answer(
+        await _answer_and_track(
+            message,
+            state,
             "Можете нажать «Изменить данные» на карточке выше "
-            "или выбрать удаление/сохранение диалога в сообщении ниже."
+            "или выбрать удаление/сохранение диалога в сообщении ниже.",
         )
     elif current == RegistrationStates.waiting_name.state:
         await _answer_and_track(message, state, "Напишите имя текстом (например: Анна).")
