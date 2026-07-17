@@ -6,14 +6,15 @@ from beartype import beartype
 from pydantic import BaseModel, Field, model_validator
 
 # Формат сообщения: id/user_id/weight/proteins/fats/carbs/kkals/datetime
-# id в сообщении игнорируется (в БД — автоинкремент).
+# id и user_id в сообщении игнорируются:
+#   id — автоинкремент в БД,
+#   user_id — берётся из таблицы users по telegram_id.
 # Пустое значение или «-» означает NULL.
 
 
 class ParsedDailyEntry(BaseModel):
     """Строка дневника после разбора формата с разделителем '/'."""
 
-    user_id: int = Field(gt=0)
     weight: float | None = Field(default=None, gt=5, lt=500)
     proteins: int | None = Field(default=None, ge=0, le=1000)
     fats: int | None = Field(default=None, ge=0, le=1000)
@@ -87,9 +88,8 @@ def parse_daily_entry_line(text: str) -> ParsedDailyEntry | None:
     if len(parts) != 8:
         return None
 
-    # parts[0] — id из сообщения, в БД не используем
+    # parts[0], parts[1] — id и user_id из сообщения, в БД не используем
     try:
-        user_id = int(parts[1])
         weight = _parse_optional_float(parts[2])
         proteins = _parse_optional_int(parts[3])
         fats = _parse_optional_int(parts[4])
@@ -97,7 +97,6 @@ def parse_daily_entry_line(text: str) -> ParsedDailyEntry | None:
         kkals = _parse_optional_int(parts[6])
         entry_datetime = _parse_entry_datetime(parts[7])
         return ParsedDailyEntry(
-            user_id=user_id,
             weight=weight,
             proteins=proteins,
             fats=fats,

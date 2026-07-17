@@ -2,12 +2,37 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, Integer, func
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
     """Базовый класс моделей SQLAlchemy."""
+
+
+class User(Base):
+    """Профиль пользователя после регистрации в боте."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    telegram_id: Mapped[int] = mapped_column(Integer, unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    age: Mapped[int] = mapped_column(Integer, nullable=False)
+    sex: Mapped[str] = mapped_column(String(16), nullable=False)
+    weight_kg: Mapped[float] = mapped_column(Float, nullable=False)
+    lifestyle: Mapped[str] = mapped_column(String(32), nullable=False)
+    goal: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    daily_entries: Mapped[list[DailyEntry]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
 
 class DailyEntry(Base):
@@ -16,7 +41,12 @@ class DailyEntry(Base):
     __tablename__ = "daily_entries"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    # Связь с users.id (не с telegram_id)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
     weight: Mapped[float | None] = mapped_column(Float, nullable=True)
     proteins: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fats: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -29,3 +59,5 @@ class DailyEntry(Base):
         server_default=func.now(),
         nullable=False,
     )
+
+    user: Mapped[User] = relationship(back_populates="daily_entries")

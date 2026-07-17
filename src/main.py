@@ -5,10 +5,13 @@ import logging
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand
 from beartype import beartype
 
 from src.config import get_settings
 from src.db.session import close_db, init_db
+from src.handlers.registration import router as registration_router
 from src.handlers.weight import router as weight_router
 
 logger = logging.getLogger(__name__)
@@ -23,7 +26,16 @@ async def run_bot() -> None:
 
     session = AiohttpSession(proxy=settings.proxy_url) if settings.proxy_url else AiohttpSession()
     bot = Bot(token=settings.bot_token, session=session)
-    dispatcher = Dispatcher()
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="Старт / регистрация"),
+            BotCommand(command="reset", description="Удалить мой профиль (для тестов)"),
+        ]
+    )
+    # MemoryStorage хранит шаги FSM (регистрация) в памяти процесса
+    dispatcher = Dispatcher(storage=MemoryStorage())
+    # Регистрация раньше weight: иначе catch-all перехватит ответы на вопросы
+    dispatcher.include_router(registration_router)
     dispatcher.include_router(weight_router)
 
     try:

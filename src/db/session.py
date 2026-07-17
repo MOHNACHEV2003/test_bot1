@@ -4,6 +4,8 @@ import logging
 from pathlib import Path
 
 from beartype import beartype
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -17,6 +19,15 @@ logger = logging.getLogger(__name__)
 
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+@event.listens_for(Engine, "connect")
+def _enable_sqlite_foreign_keys(dbapi_connection: object, _connection_record: object) -> None:
+    """Включить проверку FOREIGN KEY в SQLite (по умолчанию выключена)."""
+    # dbapi_connection — сырое соединение SQLite; у него есть cursor()
+    cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
 
 
 @beartype
@@ -45,6 +56,18 @@ async def init_db(database_url: str) -> None:
         await connection.run_sync(Base.metadata.create_all)
 
     logger.info("База данных инициализирована.")
+
+
+@beartype
+async def reset_all_tables() -> None:
+    """Удалить все таблицы и создать заново (полная очистка данных)."""
+    if _engine is None:
+        msg = "База данных не инициализирована. Вызовите init_db() сначала."
+        raise RuntimeError(msg)
+    async with _engine.begin() as connection:
+        await connection.run_sync(Base.metadata.drop_all)
+        await connection.run_sync(Base.metadata.create_all)
+    logger.info("Все таблицы пересозданы, данные очищены.")
 
 
 @beartype
