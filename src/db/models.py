@@ -23,6 +23,8 @@ class User(Base):
     weight_kg: Mapped[float] = mapped_column(Float, nullable=False)
     lifestyle: Mapped[str] = mapped_column(String(32), nullable=False)
     goal: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Смещение от UTC в минутах (например 180 = UTC+3). None — ещё не выбирал.
+    utc_offset_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

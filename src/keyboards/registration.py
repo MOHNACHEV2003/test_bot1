@@ -10,6 +10,7 @@ from aiogram.types import (
 from beartype import beartype
 
 from src.db.enums import GOAL_LABELS, LIFESTYLE_LABELS, SEX_LABELS, Goal, Lifestyle, Sex
+from src.timezones import TIMEZONE_OPTIONS
 
 REGISTER_BUTTON_TEXT = "Зарегистрироваться"
 
@@ -30,6 +31,12 @@ class RegGoalCb(CallbackData, prefix="reg_goal"):
     """Callback выбора цели."""
 
     value: str
+
+
+class RegTzCb(CallbackData, prefix="reg_tz"):
+    """Callback выбора часового пояса при регистрации."""
+
+    offset_min: int
 
 
 @beartype
@@ -90,4 +97,24 @@ def goal_inline_keyboard() -> InlineKeyboardMarkup:
                 )
             ]
         )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@beartype
+def timezone_inline_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки UTC± с примером города (шаг регистрации)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for option in TIMEZONE_OPTIONS:
+        row.append(
+            InlineKeyboardButton(
+                text=option.button_label,
+                callback_data=RegTzCb(offset_min=option.offset_minutes).pack(),
+            )
+        )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows)

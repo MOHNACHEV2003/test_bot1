@@ -23,12 +23,15 @@ from src.keyboards.registration import (
     RegGoalCb,
     RegLifestyleCb,
     RegSexCb,
+    RegTzCb,
     goal_inline_keyboard,
     lifestyle_inline_keyboard,
     register_reply_keyboard,
     sex_inline_keyboard,
+    timezone_inline_keyboard,
 )
 from src.parsing.registration import parse_age, parse_name, parse_weight
+from src.timezones import format_utc_offset, is_known_offset
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,7 @@ class RegistrationStates(StatesGroup):
     waiting_weight = State()
     waiting_lifestyle = State()
     waiting_goal = State()
+    waiting_timezone = State()
 
 
 @beartype
@@ -111,8 +115,10 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
     if existing is not None:
         await message.answer(
-            f"С возвращением, {existing.name}! Вы уже зарегистрированы.\n"
-            "Для тестов: /reset — удалить профиль и зарегистрироваться заново.",
+            f"С возвращением, {existing.name}! Вы уже зарегистрированы.\n\n"
+            "Чтобы выбрать день для записи питания и тренировок — "
+            "команда «Добавить дату» (/add_date).\n"
+            "Для тестов: /reset — удалить профиль.",
             reply_markup=ReplyKeyboardRemove(),
         )
         return
@@ -162,7 +168,7 @@ async def cmd_reset(message: Message, state: FSMContext) -> None:
 @router.message(F.text == REGISTER_BUTTON_TEXT)
 @beartype
 async def start_registration(message: Message, state: FSMContext) -> None:
-    """Начать опрос: имя → возраст → пол → вес → образ жизни → цель."""
+    """Начать опрос: имя → … → цель → часовой пояс."""
     user = message.from_user
     if user is None:
         await message.answer("Не удалось определить пользователя.")
@@ -312,11 +318,40 @@ async def process_goal(
     callback_data: RegGoalCb,
     state: FSMContext,
 ) -> None:
-    """Принять цель, сохранить профиль, очистить чат регистрации и показать итог."""
+    """Принять цель и спросить часовой пояс."""
     try:
         goal = Goal(callback_data.value)
     except ValueError:
         await callback.answer("Некорректный выбор.", show_alert=True)
+        return
+
+    await state.update_data(goal=goal.value)
+    await state.set_state(RegistrationStates.waiting_timezone)
+    await callback.answer()
+    msg = _callback_message(callback)
+    if msg is not None:
+        await _track_message(state, msg.message_id)
+        await msg.edit_reply_markup(reply_markup=None)
+        sent = await msg.answer(
+            f"Цель: {GOAL_LABELS[goal]}\n\n"
+            "Выберите ваш часовой пояс.\n"
+            "Рядом с UTC указан пример города — так проще понять смещение.",
+            reply_markup=timezone_inline_keyboard(),
+        )
+        await _track_message(state, sent.message_id)
+
+
+@router.callback_query(StateFilter(RegistrationStates.waiting_timezone), RegTzCb.filter())
+@beartype
+async def process_timezone(
+    callback: CallbackQuery,
+    callback_data: RegTzCb,
+    state: FSMContext,
+) -> None:
+    """Принять часовой пояс, сохранить профиль, очистить чат и показать итог."""
+    offset = callback_data.offset_min
+    if not is_known_offset(offset):
+        await callback.answer("Неизвестный пояс. Выберите из списка.", show_alert=True)
         return
 
     user = callback.from_user
@@ -326,6 +361,7 @@ async def process_goal(
     sex_raw = data.get("sex")
     weight_kg = data.get("weight_kg")
     lifestyle_raw = data.get("lifestyle")
+    goal_raw = data.get("goal")
 
     msg = _callback_message(callback)
     if msg is not None:
@@ -338,6 +374,7 @@ async def process_goal(
         or not isinstance(weight_kg, (int, float))
         or isinstance(weight_kg, bool)
         or not isinstance(lifestyle_raw, str)
+        or not isinstance(goal_raw, str)
     ):
         await callback.answer()
         if msg is not None:
@@ -352,6 +389,7 @@ async def process_goal(
     try:
         sex = Sex(sex_raw)
         lifestyle = Lifestyle(lifestyle_raw)
+        goal = Goal(goal_raw)
     except ValueError:
         await callback.answer()
         if msg is not None:
@@ -387,6 +425,7 @@ async def process_goal(
                 weight_kg=float(weight_kg),
                 lifestyle=lifestyle,
                 goal=goal,
+                utc_offset_minutes=offset,
             )
     except Exception:
         logger.exception("Не удалось сохранить регистрацию telegram_id=%s", user.id)
@@ -422,8 +461,11 @@ async def process_goal(
         f"Пол: {SEX_LABELS[sex]}\n"
         f"Вес: {saved.weight_kg} кг\n"
         f"Образ жизни: {LIFESTYLE_LABELS[lifestyle]}\n"
-        f"Цель: {GOAL_LABELS[goal]}\n\n"
-        "Для тестов: /reset — удалить профиль и пройти регистрацию снова."
+        f"Цель: {GOAL_LABELS[goal]}\n"
+        f"Часовой пояс: {format_utc_offset(offset)}\n\n"
+        "Чтобы добавить день для записи питания и тренировок — "
+        "откройте меню команд и выберите «Добавить дату» (/add_date).\n"
+        "Для тестов: /reset — удалить профиль."
     )
     await bot.send_message(chat_id=chat_id, text=summary)
     logger.info("Регистрация завершена: user_id=%s telegram_id=%s", saved.id, user.id)
@@ -446,6 +488,10 @@ async def registration_unexpected_input(message: Message, state: FSMContext) -> 
     elif current == RegistrationStates.waiting_goal.state:
         await _answer_and_track(
             message, state, "Выберите цель кнопкой под предыдущим сообщением."
+        )
+    elif current == RegistrationStates.waiting_timezone.state:
+        await _answer_and_track(
+            message, state, "Выберите часовой пояс кнопкой под предыдущим сообщением."
         )
     elif current == RegistrationStates.waiting_name.state:
         await _answer_and_track(message, state, "Напишите имя текстом (например: Анна).")

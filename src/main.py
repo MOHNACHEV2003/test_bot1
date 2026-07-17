@@ -11,8 +11,10 @@ from beartype import beartype
 
 from src.config import get_settings
 from src.db.session import close_db, init_db
+from src.handlers.day_entry import router as day_entry_router
 from src.handlers.registration import router as registration_router
 from src.handlers.weight import router as weight_router
+from src.middlewares.registration_gate import RegistrationGateMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -29,13 +31,19 @@ async def run_bot() -> None:
     await bot.set_my_commands(
         [
             BotCommand(command="start", description="Старт / регистрация"),
+            BotCommand(command="add_date", description="Добавить дату"),
             BotCommand(command="reset", description="Удалить мой профиль (для тестов)"),
         ]
     )
     # MemoryStorage хранит шаги FSM (регистрация) в памяти процесса
     dispatcher = Dispatcher(storage=MemoryStorage())
-    # Регистрация раньше weight: иначе catch-all перехватит ответы на вопросы
+    # Центральный шлюз: незарегистрированным — только регистрация и /reset
+    registration_gate = RegistrationGateMiddleware()
+    dispatcher.message.outer_middleware(registration_gate)
+    dispatcher.callback_query.outer_middleware(registration_gate)
+    # Регистрация → выбор даты → weight (catch-all последним)
     dispatcher.include_router(registration_router)
+    dispatcher.include_router(day_entry_router)
     dispatcher.include_router(weight_router)
 
     try:

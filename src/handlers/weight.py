@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.types import Message
 from beartype import beartype
 
@@ -15,19 +15,18 @@ logger = logging.getLogger(__name__)
 router = Router(name="weight")
 
 _HELP_TEXT = (
-    "Сначала зарегистрируйтесь через /start.\n\n"
-    "Формат записи (8 полей через /):\n"
+    "Чтобы внести питание за день: команда «Добавить дату» (/add_date).\n\n"
+    "Либо старый формат (8 полей через /):\n"
     "id/user_id/weight/proteins/fats/carbs/kkals/datetime\n"
-    "Пример: 1/-/70.2/119/99/186/2292/11.07.2026\n"
-    "Пустое поле или «-» = нет данных.\n"
-    "id и user_id в сообщении игнорируются: user_id берётся из вашей регистрации."
+    "Пример: 1/-/70.2/119/99/186/2292/11.07.2026"
 )
 
 
-@router.message()
+@router.message(F.text, ~F.text.startswith("/"))
 @beartype
 async def weight_handler(message: Message) -> None:
-    """Принять строку дневника, сохранить в БД и подтвердить приём."""
+    """Принять строку дневника (не команды), сохранить в БД и подтвердить приём."""
+    # Команды (/add_date и др.) обрабатывают другие роутеры — сюда не пускаем
     if not message.text:
         await message.answer(_HELP_TEXT)
         return
@@ -47,9 +46,7 @@ async def weight_handler(message: Message) -> None:
         async with session_factory() as session:
             db_user = await get_user_by_telegram_id(session, telegram_user.id)
             if db_user is None:
-                await message.answer(
-                    "Вы ещё не зарегистрированы. Нажмите /start и пройдите регистрацию."
-                )
+                await message.answer("Сначала /start и регистрация.")
                 return
 
             entry = await save_daily_entry(

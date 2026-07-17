@@ -4,9 +4,10 @@ import logging
 from pathlib import Path
 
 from beartype import beartype
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
@@ -44,6 +45,17 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
 
 
 @beartype
+async def _ensure_users_utc_offset_column(connection: AsyncConnection) -> None:
+    """Добавить users.utc_offset_minutes, если таблица уже была без этой колонки."""
+    result = await connection.execute(text("PRAGMA table_info(users)"))
+    columns = {row[1] for row in result.fetchall()}
+    if "utc_offset_minutes" in columns:
+        return
+    await connection.execute(text("ALTER TABLE users ADD COLUMN utc_offset_minutes INTEGER"))
+    logger.info("Добавлена колонка users.utc_offset_minutes")
+
+
+@beartype
 async def init_db(database_url: str) -> None:
     """Создать async-движок, фабрику сессий и таблицы при старте."""
     global _engine, _session_factory
@@ -54,6 +66,8 @@ async def init_db(database_url: str) -> None:
 
     async with _engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        if database_url.startswith("sqlite"):
+            await _ensure_users_utc_offset_column(connection)
 
     logger.info("База данных инициализирована.")
 

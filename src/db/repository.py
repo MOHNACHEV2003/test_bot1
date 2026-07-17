@@ -47,6 +47,7 @@ async def create_user(
     weight_kg: float,
     lifestyle: Lifestyle,
     goal: Goal,
+    utc_offset_minutes: int,
 ) -> User:
     """Создать профиль пользователя после регистрации."""
     user = User(
@@ -57,6 +58,7 @@ async def create_user(
         weight_kg=weight_kg,
         lifestyle=lifestyle.value,
         goal=goal.value,
+        utc_offset_minutes=utc_offset_minutes,
     )
     session.add(user)
     try:
@@ -67,7 +69,8 @@ async def create_user(
         logger.exception("Ошибка сохранения пользователя telegram_id=%s", telegram_id)
         raise
     logger.info(
-        "Создан пользователь id=%s telegram_id=%s name=%s age=%s sex=%s weight=%s lifestyle=%s goal=%s",
+        "Создан пользователь id=%s telegram_id=%s name=%s age=%s sex=%s weight=%s "
+        "lifestyle=%s goal=%s utc_offset_minutes=%s",
         user.id,
         user.telegram_id,
         user.name,
@@ -76,6 +79,38 @@ async def create_user(
         user.weight_kg,
         user.lifestyle,
         user.goal,
+        user.utc_offset_minutes,
+    )
+    return user
+
+
+@beartype
+async def update_user_utc_offset(
+    session: AsyncSession,
+    telegram_id: int,
+    utc_offset_minutes: int,
+) -> User | None:
+    """Сохранить выбранный часовой пояс пользователя. None, если профиля нет."""
+    user = await get_user_by_telegram_id(session, telegram_id)
+    if user is None:
+        return None
+    user.utc_offset_minutes = utc_offset_minutes
+    try:
+        await session.commit()
+        await session.refresh(user)
+    except Exception:
+        await session.rollback()
+        logger.exception(
+            "Ошибка сохранения utc_offset telegram_id=%s offset=%s",
+            telegram_id,
+            utc_offset_minutes,
+        )
+        raise
+    logger.info(
+        "Сохранён utc_offset_minutes=%s для telegram_id=%s (user_id=%s)",
+        utc_offset_minutes,
+        telegram_id,
+        user.id,
     )
     return user
 

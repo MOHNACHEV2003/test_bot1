@@ -82,6 +82,31 @@ def _parse_entry_datetime(raw: str) -> datetime | None:
 
 
 @beartype
+def parse_nutrition_line(text: str) -> ParsedDailyEntry | None:
+    """Разобрать строку вес/белки/жиры/углеводы/ккал (дата задаётся отдельно)."""
+    parts = [part.strip() for part in text.strip().split("/")]
+    if len(parts) != 5:
+        return None
+
+    try:
+        weight = _parse_optional_float(parts[0])
+        proteins = _parse_optional_int(parts[1])
+        fats = _parse_optional_int(parts[2])
+        carbs = _parse_optional_int(parts[3])
+        kkals = _parse_optional_int(parts[4])
+        return ParsedDailyEntry(
+            weight=weight,
+            proteins=proteins,
+            fats=fats,
+            carbs=carbs,
+            kkals=kkals,
+            entry_datetime=None,
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+@beartype
 def parse_daily_entry_line(text: str) -> ParsedDailyEntry | None:
     """Разобрать строку id/user_id/weight/proteins/fats/carbs/kkals/datetime."""
     parts = [part.strip() for part in text.strip().split("/")]
