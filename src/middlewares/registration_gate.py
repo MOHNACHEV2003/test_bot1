@@ -27,6 +27,7 @@ _REG_CALLBACK_PREFIXES: tuple[str, ...] = (
     "reg_goal",
     "reg_tz",
     "reg_clean",
+    "reg_edit",
 )
 
 

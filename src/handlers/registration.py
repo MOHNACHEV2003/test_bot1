@@ -23,12 +23,15 @@ from src.keyboards.main_menu import main_menu_keyboard
 from src.keyboards.registration import (
     REGISTER_BUTTON_TEXT,
     RegCleanupCb,
+    RegEditCb,
     RegGoalCb,
     RegLifestyleCb,
     RegSexCb,
     RegTzCb,
     cleanup_choice_inline_keyboard,
+    edit_fields_inline_keyboard,
     goal_inline_keyboard,
+    greeting_edit_inline_keyboard,
     lifestyle_inline_keyboard,
     register_reply_keyboard,
     sex_inline_keyboard,
@@ -42,9 +45,15 @@ logger = logging.getLogger(__name__)
 router = Router(name="registration")
 
 _REG_MSG_IDS_KEY = "reg_message_ids"
-_CLEANUP_HINT = (
-    "Вы можете убрать историю сообщений выше, нажав кнопку ниже ⬇️\n\n"
+_EDIT_RETURN_KEY = "edit_return_state"
+_PENDING_UTC_KEY = "pending_utc_offset"
+_GREETING_MSG_ID_KEY = "greeting_message_id"
+_CLEANUP_MSG_ID_KEY = "cleanup_message_id"
+_SUPPORT_HINT = (
+    "❗ Если вы заметите ошибку в данных позже, напишите нам "
+    "(Меню → Поддержка) ❗\n\n"
 )
+_CLEANUP_HINT = "Вы можете убрать историю сообщений выше, нажав кнопку ниже ⬇️"
 _GREETING_BODY_KEY = "reg_greeting_body"
 
 
@@ -92,6 +101,166 @@ async def _answer_and_track(
     sent = await message.answer(text, reply_markup=reply_markup)
     await _track_message(state, sent.message_id)
     return sent
+
+
+@beartype
+def _editable_fields_from_data(data: dict[str, object]) -> list[str]:
+    """Поля, которые уже есть в FSM и можно исправить."""
+    fields: list[str] = []
+    if isinstance(data.get("name"), str):
+        fields.append("name")
+    if isinstance(data.get("age"), int) and not isinstance(data.get("age"), bool):
+        fields.append("age")
+    if isinstance(data.get("sex"), str):
+        fields.append("sex")
+    weight = data.get("weight_kg")
+    if isinstance(weight, (int, float)) and not isinstance(weight, bool):
+        fields.append("weight")
+    if isinstance(data.get("lifestyle"), str):
+        fields.append("lifestyle")
+    if isinstance(data.get("goal"), str):
+        fields.append("goal")
+    offset = data.get(_PENDING_UTC_KEY)
+    if isinstance(offset, int) and not isinstance(offset, bool):
+        fields.append("timezone")
+    return fields
+
+
+@beartype
+def _summary_from_fsm_data(data: dict[str, object]) -> str | None:
+    """Собрать карточку из данных FSM; None, если чего-то не хватает."""
+    name = data.get("name")
+    age = data.get("age")
+    sex_raw = data.get("sex")
+    weight_kg = data.get("weight_kg")
+    lifestyle_raw = data.get("lifestyle")
+    goal_raw = data.get("goal")
+    offset = data.get(_PENDING_UTC_KEY)
+    if (
+        not isinstance(name, str)
+        or not isinstance(age, int)
+        or isinstance(age, bool)
+        or not isinstance(sex_raw, str)
+        or not isinstance(weight_kg, (int, float))
+        or isinstance(weight_kg, bool)
+        or not isinstance(lifestyle_raw, str)
+        or not isinstance(goal_raw, str)
+        or not isinstance(offset, int)
+        or isinstance(offset, bool)
+    ):
+        return None
+    try:
+        sex = Sex(sex_raw)
+        lifestyle = Lifestyle(lifestyle_raw)
+        goal = Goal(goal_raw)
+    except ValueError:
+        return None
+    telegram_id = data.get("telegram_id")
+    is_admin = isinstance(telegram_id, int) and is_admin_telegram_id(telegram_id)
+    return _build_registration_summary(
+        name=name,
+        age=age,
+        sex=sex,
+        weight_kg=float(weight_kg),
+        lifestyle=lifestyle,
+        goal=goal,
+        offset_minutes=offset,
+        is_admin=is_admin,
+    )
+
+
+@beartype
+def _greeting_text(summary_body: str) -> str:
+    """Текст приветствия: предупреждение про поддержку + карточка."""
+    return f"{_SUPPORT_HINT}{summary_body}"
+
+
+@beartype
+async def _resume_after_edit(message: Message, state: FSMContext, return_state: str) -> None:
+    """Вернуться к шагу регистрации после правки поля."""
+    await state.update_data({_EDIT_RETURN_KEY: None})
+    if return_state == RegistrationStates.waiting_lifestyle.state:
+        await state.set_state(RegistrationStates.waiting_lifestyle)
+        await _answer_and_track(
+            message,
+            state,
+            "Продолжите регистрацию — выберите образ жизни:",
+            reply_markup=lifestyle_inline_keyboard(with_edit=True),
+        )
+        return
+    if return_state == RegistrationStates.waiting_goal.state:
+        await state.set_state(RegistrationStates.waiting_goal)
+        await _answer_and_track(
+            message,
+            state,
+            "Продолжите регистрацию — выберите цель:",
+            reply_markup=goal_inline_keyboard(with_edit=True),
+        )
+        return
+    if return_state == RegistrationStates.waiting_timezone.state:
+        await state.set_state(RegistrationStates.waiting_timezone)
+        await _answer_and_track(
+            message,
+            state,
+            "Продолжите регистрацию — выберите часовой пояс.\n"
+            "Рядом с UTC указан пример города.",
+            reply_markup=timezone_inline_keyboard(with_edit=False),
+        )
+        return
+    if return_state == RegistrationStates.waiting_cleanup_choice.state:
+        await state.set_state(RegistrationStates.waiting_cleanup_choice)
+        data = await state.get_data()
+        # telegram_id для превью роли админа
+        if message.from_user is not None:
+            await state.update_data(telegram_id=message.from_user.id)
+            data = await state.get_data()
+        summary = _summary_from_fsm_data(data)
+        if summary is None:
+            await _answer_and_track(
+                message,
+                state,
+                "Не удалось обновить карточку. Нажмите /start и начните заново.",
+            )
+            await state.clear()
+            return
+        await state.update_data({_GREETING_BODY_KEY: summary})
+        greeting_id = data.get(_GREETING_MSG_ID_KEY)
+        bot = message.bot
+        if bot is not None and isinstance(greeting_id, int):
+            try:
+                await bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=greeting_id,
+                    text=_greeting_text(summary),
+                    reply_markup=greeting_edit_inline_keyboard(),
+                )
+            except Exception:
+                logger.debug("Не удалось обновить приветствие id=%s", greeting_id)
+        await _answer_and_track(
+            message,
+            state,
+            "Данные обновлены. При необходимости снова нажмите «Изменить данные» "
+            "или выберите, удалять ли диалог выше — сообщением ниже.",
+        )
+        return
+    await state.set_state(RegistrationStates.waiting_lifestyle)
+    await _answer_and_track(
+        message,
+        state,
+        "Продолжите регистрацию — выберите образ жизни:",
+        reply_markup=lifestyle_inline_keyboard(with_edit=True),
+    )
+
+
+@beartype
+async def _try_resume_after_edit(message: Message, state: FSMContext) -> bool:
+    """Если шла правка поля — вернуться к прежнему шагу. True = правка завершена."""
+    data = await state.get_data()
+    return_raw = data.get(_EDIT_RETURN_KEY)
+    if isinstance(return_raw, str) and return_raw:
+        await _resume_after_edit(message, state, return_raw)
+        return True
+    return False
 
 
 @beartype
@@ -286,6 +455,8 @@ async def process_name(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(name=name)
+    if await _try_resume_after_edit(message, state):
+        return
     await state.set_state(RegistrationStates.waiting_age)
     await _answer_and_track(message, state, "Сколько вам полных лет? (число от 10 до 100)")
 
@@ -303,6 +474,8 @@ async def process_age(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(age=age)
+    if await _try_resume_after_edit(message, state):
+        return
     await state.set_state(RegistrationStates.waiting_sex)
     await _answer_and_track(message, state, "Укажите пол:", reply_markup=sex_inline_keyboard())
 
@@ -310,7 +483,7 @@ async def process_age(message: Message, state: FSMContext) -> None:
 @router.callback_query(StateFilter(RegistrationStates.waiting_sex), RegSexCb.filter())
 @beartype
 async def process_sex(callback: CallbackQuery, callback_data: RegSexCb, state: FSMContext) -> None:
-    """Принять пол и спросить вес."""
+    """Принять пол и спросить вес (или вернуться после правки)."""
     try:
         sex = Sex(callback_data.value)
     except ValueError:
@@ -318,22 +491,26 @@ async def process_sex(callback: CallbackQuery, callback_data: RegSexCb, state: F
         return
 
     await state.update_data(sex=sex.value)
-    await state.set_state(RegistrationStates.waiting_weight)
     await callback.answer()
     msg = _callback_message(callback)
     if msg is not None:
         await _track_message(state, msg.message_id)
         await msg.edit_reply_markup(reply_markup=None)
+        if await _try_resume_after_edit(msg, state):
+            return
+        await state.set_state(RegistrationStates.waiting_weight)
         sent = await msg.answer(
             f"Пол: {SEX_LABELS[sex]}\n\nВведите текущий вес в кг (например: 72.5)."
         )
         await _track_message(state, sent.message_id)
+        return
+    await state.set_state(RegistrationStates.waiting_weight)
 
 
 @router.message(StateFilter(RegistrationStates.waiting_weight), F.text)
 @beartype
 async def process_weight(message: Message, state: FSMContext) -> None:
-    """Принять вес и предложить образ жизни."""
+    """Принять вес и предложить образ жизни (или вернуться после правки)."""
     if message.text is None:
         return
     await _track_message(state, message.message_id)
@@ -347,12 +524,14 @@ async def process_weight(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(weight_kg=weight_kg)
+    if await _try_resume_after_edit(message, state):
+        return
     await state.set_state(RegistrationStates.waiting_lifestyle)
     await _answer_and_track(
         message,
         state,
         "Выберите образ жизни:",
-        reply_markup=lifestyle_inline_keyboard(),
+        reply_markup=lifestyle_inline_keyboard(with_edit=True),
     )
 
 
@@ -363,7 +542,7 @@ async def process_lifestyle(
     callback_data: RegLifestyleCb,
     state: FSMContext,
 ) -> None:
-    """Принять образ жизни и предложить цель."""
+    """Принять образ жизни и предложить цель (или вернуться после правки)."""
     try:
         lifestyle = Lifestyle(callback_data.value)
     except ValueError:
@@ -371,17 +550,21 @@ async def process_lifestyle(
         return
 
     await state.update_data(lifestyle=lifestyle.value)
-    await state.set_state(RegistrationStates.waiting_goal)
     await callback.answer()
     msg = _callback_message(callback)
     if msg is not None:
         await _track_message(state, msg.message_id)
         await msg.edit_reply_markup(reply_markup=None)
+        if await _try_resume_after_edit(msg, state):
+            return
+        await state.set_state(RegistrationStates.waiting_goal)
         sent = await msg.answer(
             f"Образ жизни: {LIFESTYLE_LABELS[lifestyle]}\n\nВыберите цель:",
-            reply_markup=goal_inline_keyboard(),
+            reply_markup=goal_inline_keyboard(with_edit=True),
         )
         await _track_message(state, sent.message_id)
+        return
+    await state.set_state(RegistrationStates.waiting_goal)
 
 
 @router.callback_query(StateFilter(RegistrationStates.waiting_goal), RegGoalCb.filter())
@@ -391,7 +574,7 @@ async def process_goal(
     callback_data: RegGoalCb,
     state: FSMContext,
 ) -> None:
-    """Принять цель и спросить часовой пояс."""
+    """Принять цель и спросить часовой пояс (или вернуться после правки)."""
     try:
         goal = Goal(callback_data.value)
     except ValueError:
@@ -399,19 +582,155 @@ async def process_goal(
         return
 
     await state.update_data(goal=goal.value)
-    await state.set_state(RegistrationStates.waiting_timezone)
     await callback.answer()
     msg = _callback_message(callback)
     if msg is not None:
         await _track_message(state, msg.message_id)
         await msg.edit_reply_markup(reply_markup=None)
+        if await _try_resume_after_edit(msg, state):
+            return
+        await state.set_state(RegistrationStates.waiting_timezone)
         sent = await msg.answer(
             f"Цель: {GOAL_LABELS[goal]}\n\n"
             "Выберите ваш часовой пояс.\n"
             "Рядом с UTC указан пример города — так проще понять смещение.",
-            reply_markup=timezone_inline_keyboard(),
+            reply_markup=timezone_inline_keyboard(with_edit=False),
         )
         await _track_message(state, sent.message_id)
+        return
+    await state.set_state(RegistrationStates.waiting_timezone)
+
+
+@router.callback_query(
+    StateFilter(
+        RegistrationStates.waiting_lifestyle,
+        RegistrationStates.waiting_goal,
+        RegistrationStates.waiting_cleanup_choice,
+    ),
+    RegEditCb.filter(),
+)
+@beartype
+async def process_edit_menu(
+    callback: CallbackQuery,
+    callback_data: RegEditCb,
+    state: FSMContext,
+) -> None:
+    """Открыть список полей, начать правку выбранного или вернуться назад."""
+    msg = _callback_message(callback)
+    data = await state.get_data()
+
+    if callback_data.action == "open":
+        fields = _editable_fields_from_data(data)
+        if not fields:
+            await callback.answer("Пока нечего менять.", show_alert=True)
+            return
+        await callback.answer()
+        if msg is not None:
+            await _track_message(state, msg.message_id)
+            sent = await msg.answer(
+                "Что изменить? Выберите пункт:",
+                reply_markup=edit_fields_inline_keyboard(fields),
+            )
+            await _track_message(state, sent.message_id)
+        return
+
+    if callback_data.action == "back":
+        await callback.answer()
+        if msg is not None:
+            await msg.edit_reply_markup(reply_markup=None)
+            current = await state.get_state()
+            if current == RegistrationStates.waiting_cleanup_choice.state:
+                await _answer_and_track(
+                    msg,
+                    state,
+                    "Хорошо. Можете править данные кнопкой на приветствии "
+                    "или выбрать очистку чата сообщением ниже.",
+                )
+            else:
+                await _answer_and_track(
+                    msg,
+                    state,
+                    "Хорошо. Продолжите регистрацию кнопками предыдущего шага.",
+                )
+        return
+
+    if callback_data.action != "field":
+        await callback.answer("Неизвестный выбор.", show_alert=True)
+        return
+
+    field = callback_data.field
+    allowed = _editable_fields_from_data(data)
+    if field not in allowed:
+        await callback.answer("Это поле ещё нельзя менять.", show_alert=True)
+        return
+
+    current = await state.get_state()
+    if current is None:
+        await callback.answer("Сессия сбилась. Нажмите /start.", show_alert=True)
+        return
+
+    await state.update_data({_EDIT_RETURN_KEY: current})
+    await callback.answer()
+    if msg is not None:
+        await _track_message(state, msg.message_id)
+        await msg.edit_reply_markup(reply_markup=None)
+
+    if field == "name":
+        await state.set_state(RegistrationStates.waiting_name)
+        if msg is not None:
+            await _answer_and_track(msg, state, "Введите имя заново (например: Анна).")
+        return
+    if field == "age":
+        await state.set_state(RegistrationStates.waiting_age)
+        if msg is not None:
+            await _answer_and_track(msg, state, "Введите возраст заново (число от 10 до 100).")
+        return
+    if field == "sex":
+        await state.set_state(RegistrationStates.waiting_sex)
+        if msg is not None:
+            await _answer_and_track(
+                msg, state, "Укажите пол заново:", reply_markup=sex_inline_keyboard()
+            )
+        return
+    if field == "weight":
+        await state.set_state(RegistrationStates.waiting_weight)
+        if msg is not None:
+            await _answer_and_track(
+                msg, state, "Введите вес заново в кг (например: 72.5)."
+            )
+        return
+    if field == "lifestyle":
+        await state.set_state(RegistrationStates.waiting_lifestyle)
+        if msg is not None:
+            await _answer_and_track(
+                msg,
+                state,
+                "Выберите образ жизни заново:",
+                reply_markup=lifestyle_inline_keyboard(with_edit=False),
+            )
+        return
+    if field == "goal":
+        await state.set_state(RegistrationStates.waiting_goal)
+        if msg is not None:
+            await _answer_and_track(
+                msg,
+                state,
+                "Выберите цель заново:",
+                reply_markup=goal_inline_keyboard(with_edit=False),
+            )
+        return
+    if field == "timezone":
+        await state.set_state(RegistrationStates.waiting_timezone)
+        if msg is not None:
+            await _answer_and_track(
+                msg,
+                state,
+                "Выберите часовой пояс заново:",
+                reply_markup=timezone_inline_keyboard(with_edit=False),
+            )
+        return
+
+    await callback.answer("Неизвестное поле.", show_alert=True)
 
 
 @router.callback_query(StateFilter(RegistrationStates.waiting_timezone), RegTzCb.filter())
@@ -421,135 +740,67 @@ async def process_timezone(
     callback_data: RegTzCb,
     state: FSMContext,
 ) -> None:
-    """Принять часовой пояс, сохранить профиль, очистить чат и показать итог."""
+    """Принять часовой пояс: правка → возврат; иначе — приветствие + выбор очистки."""
     offset = callback_data.offset_min
     if not is_known_offset(offset):
         await callback.answer("Неизвестный пояс. Выберите из списка.", show_alert=True)
         return
 
-    user = callback.from_user
-    data = await state.get_data()
-    name = data.get("name")
-    age = data.get("age")
-    sex_raw = data.get("sex")
-    weight_kg = data.get("weight_kg")
-    lifestyle_raw = data.get("lifestyle")
-    goal_raw = data.get("goal")
+    await state.update_data({_PENDING_UTC_KEY: offset})
+    if callback.from_user is not None:
+        await state.update_data(telegram_id=callback.from_user.id)
 
+    await callback.answer()
     msg = _callback_message(callback)
     if msg is not None:
         await _track_message(state, msg.message_id)
+        await msg.edit_reply_markup(reply_markup=None)
+        if await _try_resume_after_edit(msg, state):
+            return
 
-    if (
-        not isinstance(name, str)
-        or not isinstance(age, int)
-        or not isinstance(sex_raw, str)
-        or not isinstance(weight_kg, (int, float))
-        or isinstance(weight_kg, bool)
-        or not isinstance(lifestyle_raw, str)
-        or not isinstance(goal_raw, str)
-    ):
-        await callback.answer()
-        if msg is not None:
-            await _answer_and_track(
-                msg,
-                state,
-                "Данные регистрации потеряны. Нажмите /start и начните заново.",
-            )
+    if msg is None or msg.bot is None:
+        await state.clear()
+        logger.error("Нет сообщения/bot после выбора TZ")
+        return
+
+    data = await state.get_data()
+    summary_body = _summary_from_fsm_data(data)
+    if summary_body is None:
+        await _answer_and_track(
+            msg,
+            state,
+            "Данные регистрации потеряны. Нажмите /start и начните заново.",
+        )
         await state.clear()
         return
 
-    try:
-        sex = Sex(sex_raw)
-        lifestyle = Lifestyle(lifestyle_raw)
-        goal = Goal(goal_raw)
-    except ValueError:
-        await callback.answer()
-        if msg is not None:
-            await _answer_and_track(
-                msg,
-                state,
-                "Данные регистрации повреждены. Нажмите /start и начните заново.",
-            )
-        await state.clear()
-        return
-
-    session_factory = get_session_factory()
-    try:
-        async with session_factory() as session:
-            existing = await get_user_by_telegram_id(session, user.id)
-            if existing is not None:
-                await callback.answer()
-                if msg is not None:
-                    await msg.edit_reply_markup(reply_markup=None)
-                    already = f"Вы уже зарегистрированы как {existing.name}."
-                    if is_admin_telegram_id(user.id):
-                        already += "\nДля тестов: /reset — удалить профиль."
-                    await msg.answer(already)
-                await state.clear()
-                return
-
-            saved = await create_user(
-                session=session,
-                telegram_id=user.id,
-                name=name,
-                age=age,
-                sex=sex,
-                weight_kg=float(weight_kg),
-                lifestyle=lifestyle,
-                goal=goal,
-                utc_offset_minutes=offset,
-            )
-    except Exception:
-        logger.exception("Не удалось сохранить регистрацию telegram_id=%s", user.id)
-        await callback.answer()
-        if msg is not None:
-            await _answer_and_track(
-                msg,
-                state,
-                "Не удалось сохранить данные. Попробуйте ещё раз позже или нажмите /start.",
-            )
-        return
-
-    await callback.answer()
-    if msg is None:
-        await state.clear()
-        logger.error("Нет сообщения callback после регистрации telegram_id=%s", user.id)
-        return
-
-    bot = msg.bot
-    if bot is None:
-        await state.clear()
-        logger.error("Нет bot в сообщении после регистрации telegram_id=%s", user.id)
-        return
-
-    chat_id = msg.chat.id
-    await _track_message(state, msg.message_id)
-
-    summary_body = _build_registration_summary(
-        name=saved.name,
-        age=saved.age,
-        sex=sex,
-        weight_kg=saved.weight_kg,
-        lifestyle=lifestyle,
-        goal=goal,
-        offset_minutes=offset,
-        is_admin=saved.adm,
-    )
     await state.update_data({_GREETING_BODY_KEY: summary_body})
     await state.set_state(RegistrationStates.waiting_cleanup_choice)
 
-    greeting_text = _CLEANUP_HINT + summary_body
-    await bot.send_message(
+    bot = msg.bot
+    chat_id = msg.chat.id
+    greeting = await bot.send_message(
         chat_id=chat_id,
-        text=greeting_text,
+        text=_greeting_text(summary_body),
+        reply_markup=greeting_edit_inline_keyboard(),
+    )
+    await _track_message(state, greeting.message_id)
+
+    cleanup = await bot.send_message(
+        chat_id=chat_id,
+        text=_CLEANUP_HINT,
         reply_markup=cleanup_choice_inline_keyboard(),
     )
+    await _track_message(state, cleanup.message_id)
+    await state.update_data(
+        {
+            _GREETING_MSG_ID_KEY: greeting.message_id,
+            _CLEANUP_MSG_ID_KEY: cleanup.message_id,
+        }
+    )
     logger.info(
-        "Регистрация завершена: user_id=%s telegram_id=%s adm=%s",
-        saved.id,
-        user.id,
-        saved.adm,
+        "Регистрация: карточка показана, ждём очистку/правки telegram_id=%s",
+        callback.from_user.id if callback.from_user else None,
     )
 
 
@@ -563,7 +814,7 @@ async def process_cleanup_choice(
     callback_data: RegCleanupCb,
     state: FSMContext,
 ) -> None:
-    """Удалить историю выше приветствия или оставить её."""
+    """Сохранить профиль в БД, затем удалить или оставить историю выше приветствия."""
     msg = _callback_message(callback)
     if msg is None or msg.bot is None:
         await callback.answer("Сообщение недоступно.", show_alert=True)
@@ -571,15 +822,75 @@ async def process_cleanup_choice(
         return
 
     data = await state.get_data()
+    name = data.get("name")
+    age = data.get("age")
+    sex_raw = data.get("sex")
+    weight_kg = data.get("weight_kg")
+    lifestyle_raw = data.get("lifestyle")
+    goal_raw = data.get("goal")
+    offset = data.get(_PENDING_UTC_KEY)
+    greeting_id = data.get(_GREETING_MSG_ID_KEY)
     body_raw = data.get(_GREETING_BODY_KEY)
-    greeting_body = body_raw if isinstance(body_raw, str) else "Регистрация завершена!"
+
+    if (
+        not isinstance(name, str)
+        or not isinstance(age, int)
+        or isinstance(age, bool)
+        or not isinstance(sex_raw, str)
+        or not isinstance(weight_kg, (int, float))
+        or isinstance(weight_kg, bool)
+        or not isinstance(lifestyle_raw, str)
+        or not isinstance(goal_raw, str)
+        or not isinstance(offset, int)
+        or isinstance(offset, bool)
+    ):
+        await callback.answer("Данные потеряны. Нажмите /start.", show_alert=True)
+        await state.clear()
+        return
+
+    try:
+        sex = Sex(sex_raw)
+        lifestyle = Lifestyle(lifestyle_raw)
+        goal = Goal(goal_raw)
+    except ValueError:
+        await callback.answer("Данные повреждены. Нажмите /start.", show_alert=True)
+        await state.clear()
+        return
+
+    user = callback.from_user
+    session_factory = get_session_factory()
+    try:
+        async with session_factory() as session:
+            existing = await get_user_by_telegram_id(session, user.id)
+            if existing is not None:
+                await callback.answer()
+                await state.clear()
+                await msg.answer(f"Вы уже зарегистрированы как {existing.name}.")
+                return
+            saved = await create_user(
+                session=session,
+                telegram_id=user.id,
+                name=name,
+                age=age,
+                sex=sex,
+                weight_kg=float(weight_kg),
+                lifestyle=lifestyle,
+                goal=goal,
+                utc_offset_minutes=offset,
+            )
+    except Exception:
+        logger.exception("Не удалось сохранить регистрацию telegram_id=%s", user.id)
+        await callback.answer("Не удалось сохранить. Попробуйте /start.", show_alert=True)
+        return
+
+    greeting_message_id = greeting_id if isinstance(greeting_id, int) else msg.message_id
 
     if callback_data.action == "delete":
         await _cleanup_messages_above_greeting(
             msg.bot,
             msg.chat.id,
             state,
-            greeting_message_id=msg.message_id,
+            greeting_message_id=greeting_message_id,
         )
         await callback.answer("История выше удалена.")
     elif callback_data.action == "keep":
@@ -588,19 +899,48 @@ async def process_cleanup_choice(
         await callback.answer("Неизвестный выбор.", show_alert=True)
         return
 
+    greeting_body = body_raw if isinstance(body_raw, str) else _build_registration_summary(
+        name=saved.name,
+        age=saved.age,
+        sex=sex,
+        weight_kg=saved.weight_kg,
+        lifestyle=lifestyle,
+        goal=goal,
+        offset_minutes=offset,
+        is_admin=saved.adm,
+    )
+
+    # Финальная карточка без предупреждения и без кнопки правок
     try:
-        await msg.edit_text(greeting_body, reply_markup=None)
+        await msg.bot.edit_message_text(
+            chat_id=msg.chat.id,
+            message_id=greeting_message_id,
+            text=greeting_body,
+            reply_markup=None,
+        )
     except Exception:
-        logger.debug("Не удалось обновить приветствие message_id=%s", msg.message_id)
+        logger.debug("Не удалось обновить финальное приветствие id=%s", greeting_message_id)
+
+    # Убрать сообщение выбора очистки
+    try:
+        await msg.delete()
+    except Exception:
         try:
             await msg.edit_reply_markup(reply_markup=None)
         except Exception:
-            logger.debug("Не удалось снять кнопки с приветствия message_id=%s", msg.message_id)
+            logger.debug("Не удалось убрать сообщение очистки")
 
     await state.clear()
-    await msg.answer(
-        "Меню бота — кнопками ниже.",
+    await msg.bot.send_message(
+        chat_id=msg.chat.id,
+        text="Меню бота — кнопками ниже.",
         reply_markup=main_menu_keyboard(),
+    )
+    logger.info(
+        "Регистрация завершена: user_id=%s telegram_id=%s adm=%s",
+        saved.id,
+        user.id,
+        saved.adm,
     )
 
 
@@ -628,7 +968,8 @@ async def registration_unexpected_input(message: Message, state: FSMContext) -> 
         )
     elif current == RegistrationStates.waiting_cleanup_choice.state:
         await message.answer(
-            "Выберите кнопку под приветствием: удалить диалог выше или оставить."
+            "Можете нажать «Изменить данные» на карточке выше "
+            "или выбрать удаление/сохранение диалога в сообщении ниже."
         )
     elif current == RegistrationStates.waiting_name.state:
         await _answer_and_track(message, state, "Напишите имя текстом (например: Анна).")

@@ -45,6 +45,24 @@ class RegCleanupCb(CallbackData, prefix="reg_clean"):
     action: str  # "delete" | "keep"
 
 
+class RegEditCb(CallbackData, prefix="reg_edit"):
+    """Правка уже введённых полей: open | field | back."""
+
+    action: str
+    field: str = ""
+
+
+EDIT_FIELD_LABELS: dict[str, str] = {
+    "name": "Имя",
+    "age": "Возраст",
+    "sex": "Пол",
+    "weight": "Вес",
+    "lifestyle": "Образ жизни",
+    "goal": "Цель",
+    "timezone": "Часовой пояс",
+}
+
+
 @beartype
 def register_reply_keyboard() -> ReplyKeyboardMarkup:
     """Клавиатура со стартовой кнопкой регистрации."""
@@ -75,8 +93,8 @@ def sex_inline_keyboard() -> InlineKeyboardMarkup:
 
 
 @beartype
-def lifestyle_inline_keyboard() -> InlineKeyboardMarkup:
-    """Четыре варианта образа жизни (от неактивного к активному)."""
+def lifestyle_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
+    """Варианты образа жизни; опционально кнопка правки данных."""
     rows: list[list[InlineKeyboardButton]] = []
     for lifestyle in Lifestyle:
         rows.append(
@@ -87,12 +105,14 @@ def lifestyle_inline_keyboard() -> InlineKeyboardMarkup:
                 )
             ]
         )
+    if with_edit:
+        rows.append(_edit_data_button_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @beartype
-def goal_inline_keyboard() -> InlineKeyboardMarkup:
-    """Четыре варианта цели."""
+def goal_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
+    """Варианты цели; опционально кнопка правки данных."""
     rows: list[list[InlineKeyboardButton]] = []
     for goal in Goal:
         rows.append(
@@ -103,13 +123,17 @@ def goal_inline_keyboard() -> InlineKeyboardMarkup:
                 )
             ]
         )
+    if with_edit:
+        rows.append(_edit_data_button_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @beartype
-def timezone_inline_keyboard() -> InlineKeyboardMarkup:
-    """Кнопки UTC± с примером города (шаг регистрации)."""
+def timezone_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
+    """Кнопки UTC± с примером города; опционально кнопка правки данных."""
     rows: list[list[InlineKeyboardButton]] = []
+    if with_edit:
+        rows.append(_edit_data_button_row())
     row: list[InlineKeyboardButton] = []
     for option in TIMEZONE_OPTIONS:
         row.append(
@@ -123,6 +147,42 @@ def timezone_inline_keyboard() -> InlineKeyboardMarkup:
             row = []
     if row:
         rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@beartype
+def _edit_data_button_row() -> list[InlineKeyboardButton]:
+    """Строка с кнопкой «Изменить данные о пользователе»."""
+    return [
+        InlineKeyboardButton(
+            text="✏️ Изменить данные о пользователе",
+            callback_data=RegEditCb(action="open").pack(),
+        )
+    ]
+
+
+@beartype
+def edit_fields_inline_keyboard(fields: list[str]) -> InlineKeyboardMarkup:
+    """Список уже заполненных полей для повторного ввода."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for field in fields:
+        label = EDIT_FIELD_LABELS.get(field, field)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=RegEditCb(action="field", field=field).pack(),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="« Назад",
+                callback_data=RegEditCb(action="back").pack(),
+            )
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -145,3 +205,9 @@ def cleanup_choice_inline_keyboard() -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+@beartype
+def greeting_edit_inline_keyboard() -> InlineKeyboardMarkup:
+    """Кнопка последней правки данных на приветствии."""
+    return InlineKeyboardMarkup(inline_keyboard=[_edit_data_button_row()])
