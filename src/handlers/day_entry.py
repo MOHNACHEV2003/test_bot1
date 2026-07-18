@@ -92,6 +92,22 @@ def _callback_message(callback: CallbackQuery) -> Message | None:
 
 
 @beartype
+async def _delete_prompt_message(msg: Message) -> None:
+    """Удалить промпт-сообщение; если нельзя — хотя бы убрать кнопки."""
+    try:
+        await msg.delete()
+    except Exception:
+        logger.warning("Не удалось удалить сообщение message_id=%s", msg.message_id)
+        try:
+            await msg.edit_reply_markup(reply_markup=None)
+        except Exception:
+            logger.warning(
+                "Не удалось убрать кнопки у message_id=%s",
+                msg.message_id,
+            )
+
+
+@beartype
 def _custom_years(offset_minutes: int) -> list[int]:
     """Годы для конструктора: прошлый, текущий, следующий (в локальном TZ)."""
     year = local_today(offset_minutes).year
@@ -283,11 +299,11 @@ async def _finish_date_selection(
     msg = _callback_message(callback)
     if msg is not None:
         await callback.answer()
-        await msg.edit_reply_markup(reply_markup=None)
         await msg.answer(
             text,
             reply_markup=metric_choice_inline_keyboard(show_back_to_cabinet=show_back),
         )
+        await _delete_prompt_message(msg)
     else:
         await callback.answer(text, show_alert=True)
 
@@ -621,11 +637,11 @@ async def process_date_menu(
         await state.set_state(DayEntryStates.waiting_custom_year)
         await callback.answer()
         if msg is not None:
-            await msg.edit_reply_markup(reply_markup=None)
             await msg.answer(
                 f"{custom_date_progress(None, None)}\nВыберите год:",
                 reply_markup=year_inline_keyboard(_custom_years(offset)),
             )
+            await _delete_prompt_message(msg)
         return
 
     await callback.answer("Неизвестный вариант.", show_alert=True)
