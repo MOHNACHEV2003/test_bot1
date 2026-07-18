@@ -10,12 +10,20 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 from beartype import beartype
 
-from src.db.models import User
-from src.db.repository import get_user_by_telegram_id, save_daily_entry, update_user_utc_offset
+from src.db.models import DailyEntry, User
+from src.db.repository import (
+    daily_entry_has_data,
+    get_daily_entry_for_day,
+    get_user_by_telegram_id,
+    upsert_daily_entry,
+    update_user_utc_offset,
+)
 from src.db.session import get_session_factory
+from src.keyboards.cabinet import cabinet_inline_keyboard, format_cabinet_text
 from src.keyboards.day_entry import (
     DayDateMenuCb,
     DayDayCb,
+    DayMetricCb,
     DayMonthCb,
     DayTzCb,
     DayYearCb,
@@ -23,15 +31,18 @@ from src.keyboards.day_entry import (
     date_menu_inline_keyboard,
     date_menu_prompt,
     day_inline_keyboard,
+    metric_choice_inline_keyboard,
     month_inline_keyboard,
     timezone_inline_keyboard,
     year_inline_keyboard,
 )
-from src.parsing.daily_entry import parse_nutrition_line
+from src.parsing.daily_entry import parse_macros_line
+from src.parsing.weight import parse_weight_kg
 from src.timezones import (
     format_date_ru,
     format_utc_offset,
     is_known_offset,
+    local_day_bounds,
     local_today,
     local_yesterday,
     timezone_from_offset,
@@ -46,23 +57,30 @@ _UTC_OFFSET_KEY = "utc_offset_minutes"
 _CUSTOM_YEAR_KEY = "custom_year"
 _CUSTOM_MONTH_KEY = "custom_month"
 
-_METRICS_HELP = (
-    "Введите данные через / (пусто или «-» = нет данных):\n"
-    "вес/белки/жиры/углеводы\n"
-    "Пример: 70.2/119/99/186\n"
+_WEIGHT_HELP = (
+    "Введите вес в кг (число, можно с запятой или точкой).\n"
+    "Примеры: 70.2   70,2   вес 82"
+)
+
+_MACROS_HELP = (
+    "Введите белки, жиры и углеводы — три целых числа (граммы).\n"
+    "Разделители: пробел, запятая, точка или точка с запятой.\n"
+    "Примеры: 119 99 186   119,99,186   119.99.186   119;99;186\n"
     "Ккал считаются сами: белки×4 + углеводы×4 + жиры×9."
 )
 
 
 class DayEntryStates(StatesGroup):
-    """Шаги выбора даты и ввода БЖУ (пояс задаётся при регистрации)."""
+    """Шаги выбора даты и ввода веса или БЖУ."""
 
     waiting_timezone = State()  # запасной путь, если в профиле ещё нет TZ
     waiting_date_menu = State()
     waiting_custom_year = State()
     waiting_custom_month = State()
     waiting_custom_day = State()
-    waiting_metrics = State()
+    waiting_metric_choice = State()
+    waiting_weight = State()
+    waiting_macros = State()
 
 
 @beartype
@@ -87,11 +105,76 @@ def _entry_datetime(chosen: date, offset_minutes: int) -> datetime:
 
 
 @beartype
+def _days_since_registration(created_at: datetime) -> int:
+    """Сколько полных дней прошло с момента регистрации."""
+    from datetime import timezone
+
+    now = datetime.now(timezone.utc)
+    created = created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc)
+    return max(0, (now - created).days)
+
+
+@beartype
+def _format_day_prompt(entry: DailyEntry | None, chosen: date, offset_minutes: int) -> str:
+    """Текст после выбора даты: пусто или одна запись (вес/БЖУ)."""
+    label = format_date_ru(chosen)
+    if entry is None or not daily_entry_has_data(entry):
+        return (
+            f"На {label} записей пока нет.\n"
+            f"Дата: {label} · {format_utc_offset(offset_minutes)}\n\n"
+            "Что заполняем?"
+        )
+
+    weight_text = "—" if entry.weight is None else str(entry.weight)
+    if entry.proteins is None and entry.fats is None and entry.carbs is None:
+        macros_text = "—"
+    else:
+        proteins = "—" if entry.proteins is None else str(entry.proteins)
+        fats = "—" if entry.fats is None else str(entry.fats)
+        carbs = "—" if entry.carbs is None else str(entry.carbs)
+        macros_text = f"{proteins}/{fats}/{carbs}"
+
+    return (
+        f"На {label} уже есть запись:\n"
+        f"Вес: {weight_text}  БЖУ: {macros_text}\n"
+        "Выйти в ЛК или изменить данные?"
+    )
+
+
+@beartype
 async def _load_registered_user(telegram_id: int) -> User | None:
     """Загрузить профиль; None, если нет (на практике шлюз уже отсёк гостей)."""
     session_factory = get_session_factory()
     async with session_factory() as session:
         return await get_user_by_telegram_id(session, telegram_id)
+
+
+@beartype
+async def _load_day_entry(
+    *,
+    telegram_id: int,
+    chosen: date,
+    offset_minutes: int,
+) -> DailyEntry | None:
+    """Единственная запись за день; дубли схлопываются и сохраняются в БД."""
+    day_start, day_end = local_day_bounds(chosen, offset_minutes)
+    session_factory = get_session_factory()
+    try:
+        async with session_factory() as session:
+            db_user = await get_user_by_telegram_id(session, telegram_id)
+            if db_user is None:
+                return None
+            entry = await get_daily_entry_for_day(session, db_user.id, day_start, day_end)
+            # Всегда commit: слияние дублей должно попасть на диск.
+            await session.commit()
+            return entry
+    except Exception:
+        logger.exception(
+            "Не удалось загрузить запись telegram_id=%s date=%s",
+            telegram_id,
+            chosen.isoformat(),
+        )
+        return None
 
 
 @beartype
@@ -178,7 +261,7 @@ async def _finish_date_selection(
     offset_minutes: int,
     chosen: date,
 ) -> None:
-    """Сохранить дату в FSM и попросить ввести вес и БЖУ."""
+    """Сохранить дату, сообщить про существующие данные и предложить Вес / БЖУ."""
     await state.update_data(
         {
             _ENTRY_DATE_KEY: chosen.isoformat(),
@@ -187,49 +270,41 @@ async def _finish_date_selection(
             _CUSTOM_MONTH_KEY: None,
         }
     )
-    await state.set_state(DayEntryStates.waiting_metrics)
+    await state.set_state(DayEntryStates.waiting_metric_choice)
+
+    day_entry = await _load_day_entry(
+        telegram_id=callback.from_user.id,
+        chosen=chosen,
+        offset_minutes=offset_minutes,
+    )
+    show_back = day_entry is not None and daily_entry_has_data(day_entry)
+    text = _format_day_prompt(day_entry, chosen, offset_minutes)
 
     msg = _callback_message(callback)
-    text = (
-        f"Дата для записи: {format_date_ru(chosen)}\n"
-        f"Часовой пояс: {format_utc_offset(offset_minutes)}\n\n"
-        f"{_METRICS_HELP}\n\n"
-        "Другая дата — снова /add_date."
-    )
     if msg is not None:
         await callback.answer()
         await msg.edit_reply_markup(reply_markup=None)
-        await msg.answer(text)
+        await msg.answer(
+            text,
+            reply_markup=metric_choice_inline_keyboard(show_back_to_cabinet=show_back),
+        )
     else:
         await callback.answer(text, show_alert=True)
 
     logger.info(
-        "Выбрана дата записи telegram_id=%s date=%s offset=%s",
+        "Выбрана дата записи telegram_id=%s date=%s offset=%s has_data=%s",
         callback.from_user.id,
         chosen.isoformat(),
         offset_minutes,
+        show_back,
     )
 
 
-@router.message(StateFilter(DayEntryStates.waiting_metrics), F.text)
 @beartype
-async def process_metrics(message: Message, state: FSMContext) -> None:
-    """Принять вес и БЖУ, посчитать ккал и сохранить запись на выбранную дату."""
-    if message.text is None:
-        await message.answer(_METRICS_HELP)
-        return
-
-    if message.text.startswith("/"):
-        await message.answer(
-            "Сейчас жду строку с БЖУ. Чтобы сменить дату — /add_date.\n\n" + _METRICS_HELP
-        )
-        return
-
-    parsed = parse_nutrition_line(message.text)
-    if parsed is None:
-        await message.answer("Не понял формат.\n\n" + _METRICS_HELP)
-        return
-
+async def _read_entry_session(
+    state: FSMContext,
+) -> tuple[date, int] | None:
+    """Прочитать выбранную дату и смещение из FSM; None если сессия битая."""
     data = await state.get_data()
     entry_raw = data.get(_ENTRY_DATE_KEY)
     offset_raw = data.get(_UTC_OFFSET_KEY)
@@ -238,23 +313,106 @@ async def process_metrics(message: Message, state: FSMContext) -> None:
         or not isinstance(offset_raw, int)
         or isinstance(offset_raw, bool)
     ):
-        await message.answer("Сессия сбилась. Нажмите /add_date и выберите дату снова.")
-        await state.clear()
-        return
-
+        return None
     try:
-        chosen = date.fromisoformat(entry_raw)
+        return date.fromisoformat(entry_raw), offset_raw
     except ValueError:
-        await message.answer("Сессия сбилась. Нажмите /add_date и выберите дату снова.")
+        return None
+
+
+@beartype
+async def _offer_metric_choice_again(message: Message, state: FSMContext, chosen: date) -> None:
+    """После сохранения снова предложить Вес / БЖУ и выход в ЛК."""
+    await state.set_state(DayEntryStates.waiting_metric_choice)
+    await message.answer(
+        f"Можно изменить данные за {format_date_ru(chosen)} или вернуться в ЛК.",
+        reply_markup=metric_choice_inline_keyboard(show_back_to_cabinet=True),
+    )
+
+
+@beartype
+async def _send_cabinet_card(message: Message, user: User) -> None:
+    """Показать карточку личного кабинета."""
+    await message.answer(
+        format_cabinet_text(user, _days_since_registration(user.created_at)),
+        parse_mode="HTML",
+        reply_markup=cabinet_inline_keyboard(),
+    )
+
+
+@router.callback_query(StateFilter(DayEntryStates.waiting_metric_choice), DayMetricCb.filter())
+@beartype
+async def process_metric_choice(
+    callback: CallbackQuery,
+    callback_data: DayMetricCb,
+    state: FSMContext,
+) -> None:
+    """Перейти к вводу веса/БЖУ или вернуться в личный кабинет."""
+    msg = _callback_message(callback)
+
+    if callback_data.action == "cabinet":
+        await callback.answer()
+        if msg is not None:
+            await msg.edit_reply_markup(reply_markup=None)
+        await state.clear()
+        db_user = await _load_registered_user(callback.from_user.id)
+        if db_user is None:
+            if msg is not None:
+                await msg.answer("Сначала /start и регистрация.")
+            return
+        if msg is not None:
+            await _send_cabinet_card(msg, db_user)
+        return
+
+    if callback_data.action == "weight":
+        await state.set_state(DayEntryStates.waiting_weight)
+        await callback.answer()
+        if msg is not None:
+            await msg.edit_reply_markup(reply_markup=None)
+            await msg.answer(_WEIGHT_HELP)
+        return
+
+    if callback_data.action == "macros":
+        await state.set_state(DayEntryStates.waiting_macros)
+        await callback.answer()
+        if msg is not None:
+            await msg.edit_reply_markup(reply_markup=None)
+            await msg.answer(_MACROS_HELP)
+        return
+
+    await callback.answer("Неизвестный выбор.", show_alert=True)
+
+
+@router.message(StateFilter(DayEntryStates.waiting_weight), F.text)
+@beartype
+async def process_weight_only(message: Message, state: FSMContext) -> None:
+    """Принять вес (float) и обновить единственную запись на выбранную дату."""
+    if message.text is None:
+        await message.answer(_WEIGHT_HELP)
+        return
+    if message.text.startswith("/"):
+        await message.answer("Сейчас жду вес. Чтобы сменить дату — /add_date или ЛК.\n\n" + _WEIGHT_HELP)
+        return
+
+    weight = parse_weight_kg(message.text)
+    if weight is None:
+        await message.answer("Не понял вес.\n\n" + _WEIGHT_HELP)
+        return
+
+    session_data = await _read_entry_session(state)
+    if session_data is None:
+        await message.answer("Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.")
         await state.clear()
         return
 
+    chosen, offset_minutes = session_data
     telegram_user = message.from_user
     if telegram_user is None:
         await message.answer("Не удалось определить пользователя.")
         return
 
-    entry_dt = _entry_datetime(chosen, offset_raw)
+    entry_dt = _entry_datetime(chosen, offset_minutes)
+    day_start, day_end = local_day_bounds(chosen, offset_minutes)
     session_factory = get_session_factory()
     try:
         async with session_factory() as session:
@@ -263,37 +421,111 @@ async def process_metrics(message: Message, state: FSMContext) -> None:
                 await message.answer("Сначала /start и регистрация.")
                 await state.clear()
                 return
-            entry = await save_daily_entry(
+            entry = await upsert_daily_entry(
                 session=session,
                 user_id=db_user.id,
-                weight=parsed.weight,
-                proteins=parsed.proteins,
-                fats=parsed.fats,
-                carbs=parsed.carbs,
+                day_start=day_start,
+                day_end=day_end,
                 entry_datetime=entry_dt,
+                weight=weight,
+                set_weight=True,
             )
     except Exception:
         logger.exception(
-            "Не удалось сохранить метрики telegram_id=%s date=%s",
+            "Не удалось сохранить вес telegram_id=%s date=%s",
             telegram_user.id,
-            entry_raw,
+            chosen.isoformat(),
+        )
+        await message.answer("Не удалось сохранить. Проверьте число и попробуйте ещё раз.")
+        return
+
+    logger.info(
+        "Вес сохранён entry_id=%s user_id=%s date=%s weight=%s",
+        entry.id,
+        entry.user_id,
+        chosen.isoformat(),
+        weight,
+    )
+    await message.answer(f"Вес {weight} кг за {format_date_ru(chosen)} сохранён.")
+    await _offer_metric_choice_again(message, state, chosen)
+
+
+@router.message(StateFilter(DayEntryStates.waiting_macros), F.text)
+@beartype
+async def process_macros_only(message: Message, state: FSMContext) -> None:
+    """Принять БЖУ и обновить единственную запись на выбранную дату."""
+    if message.text is None:
+        await message.answer(_MACROS_HELP)
+        return
+    if message.text.startswith("/"):
+        await message.answer(
+            "Сейчас жду БЖУ. Чтобы сменить дату — /add_date или ЛК.\n\n" + _MACROS_HELP
+        )
+        return
+
+    parsed = parse_macros_line(message.text)
+    if parsed is None:
+        await message.answer("Не понял формат БЖУ.\n\n" + _MACROS_HELP)
+        return
+
+    session_data = await _read_entry_session(state)
+    if session_data is None:
+        await message.answer("Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.")
+        await state.clear()
+        return
+
+    chosen, offset_minutes = session_data
+    telegram_user = message.from_user
+    if telegram_user is None:
+        await message.answer("Не удалось определить пользователя.")
+        return
+
+    entry_dt = _entry_datetime(chosen, offset_minutes)
+    day_start, day_end = local_day_bounds(chosen, offset_minutes)
+    session_factory = get_session_factory()
+    try:
+        async with session_factory() as session:
+            db_user = await get_user_by_telegram_id(session, telegram_user.id)
+            if db_user is None:
+                await message.answer("Сначала /start и регистрация.")
+                await state.clear()
+                return
+            entry = await upsert_daily_entry(
+                session=session,
+                user_id=db_user.id,
+                day_start=day_start,
+                day_end=day_end,
+                entry_datetime=entry_dt,
+                proteins=parsed.proteins,
+                fats=parsed.fats,
+                carbs=parsed.carbs,
+                set_macros=True,
+            )
+    except Exception:
+        logger.exception(
+            "Не удалось сохранить БЖУ telegram_id=%s date=%s",
+            telegram_user.id,
+            chosen.isoformat(),
         )
         await message.answer("Не удалось сохранить. Проверьте числа и попробуйте ещё раз.")
         return
 
-    await state.clear()
     logger.info(
-        "Метрики сохранены entry_id=%s user_id=%s date=%s",
+        "БЖУ сохранены entry_id=%s user_id=%s date=%s P=%s F=%s C=%s kkals=%s",
         entry.id,
         entry.user_id,
-        entry_raw,
+        chosen.isoformat(),
+        parsed.proteins,
+        parsed.fats,
+        parsed.carbs,
+        entry.kkals,
     )
     kkals_text = "—" if entry.kkals is None else str(entry.kkals)
     await message.answer(
-        f"Сведения за {format_date_ru(chosen)} приняты.\n"
-        f"Ккал (авто): {kkals_text}\n"
-        "Новая запись — /add_date."
+        f"БЖУ за {format_date_ru(chosen)}: "
+        f"{parsed.proteins}/{parsed.fats}/{parsed.carbs} · ккал {kkals_text}."
     )
+    await _offer_metric_choice_again(message, state, chosen)
 
 
 @router.callback_query(StateFilter(DayEntryStates.waiting_timezone), DayTzCb.filter())
@@ -469,7 +701,7 @@ async def process_custom_day(
     callback_data: DayDayCb,
     state: FSMContext,
 ) -> None:
-    """Принять день, собрать date и перейти к вводу БЖУ."""
+    """Принять день, собрать date и перейти к выбору Вес / БЖУ."""
     data = await state.get_data()
     raw_offset = data.get(_UTC_OFFSET_KEY)
     raw_year = data.get(_CUSTOM_YEAR_KEY)
@@ -522,7 +754,13 @@ async def day_entry_unexpected_message(message: Message, state: FSMContext) -> N
     }:
         await message.answer("Продолжите выбор даты кнопками (год → месяц → день).")
         return
-    if current == DayEntryStates.waiting_metrics.state:
-        await message.answer(_METRICS_HELP)
+    if current == DayEntryStates.waiting_metric_choice.state:
+        await message.answer("Выберите кнопкой: Вес, Б Ж У или «В личный кабинет» (если есть).")
         return
-    await message.answer("Нажмите /add_date, чтобы выбрать дату заполнения.")
+    if current == DayEntryStates.waiting_weight.state:
+        await message.answer(_WEIGHT_HELP)
+        return
+    if current == DayEntryStates.waiting_macros.state:
+        await message.answer(_MACROS_HELP)
+        return
+    await message.answer("Нажмите «Сделать запись» в ЛК или /add_date.")

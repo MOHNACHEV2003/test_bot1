@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 
 from beartype import beartype
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 # Формат (старый slash): id/user_id/weight/proteins/fats/carbs/datetime
-# Формат (/add_date): weight/proteins/fats/carbs
+# Формат (/add_date, combined): weight/proteins/fats/carbs
+# Формат БЖУ (кнопка): белки жиры углеводы — разделители пробел / , / ; / .
 # Ккал не вводятся: считаются как белки×4 + углеводы×4 + жиры×9.
 # id и user_id в сообщении игнорируются.
 # Пустое значение или «-» означает NULL.
+
+# Три целых через точку: 1.1.1 (не путать с десятичными 1.5)
+_DOT_INT_MACROS = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)\s*$")
 
 
 class ParsedDailyEntry(BaseModel):
@@ -30,6 +35,14 @@ class ParsedDailyEntry(BaseModel):
             msg = "Нужно хотя бы одно из полей: weight, proteins, fats, carbs"
             raise ValueError(msg)
         return self
+
+
+class ParsedMacros(BaseModel):
+    """Тройка БЖУ после разбора строки с гибкими разделителями."""
+
+    proteins: int = Field(ge=0, le=1000)
+    fats: int = Field(ge=0, le=1000)
+    carbs: int = Field(ge=0, le=2000)
 
 
 @beartype
@@ -91,6 +104,61 @@ def _parse_entry_datetime(raw: str) -> datetime | None:
         parsed = datetime.strptime(value, "%d.%m")
         return parsed.replace(year=datetime.now(tz=timezone.utc).year, tzinfo=timezone.utc)
     except ValueError:
+        return None
+
+
+@beartype
+def _split_macros_parts(text: str) -> list[str] | None:
+    """Разбить строку БЖУ на 3 части по ; / пробелу / запятой / точке."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    # Порядок важен: «1,5 2,5 3» — сначала пробел (дробь с запятой внутри поля).
+    if ";" in stripped:
+        parts = [part.strip() for part in stripped.split(";")]
+    elif len(stripped.split()) == 3:
+        parts = stripped.split()
+    elif stripped.count(",") == 2:
+        parts = [part.strip() for part in stripped.split(",")]
+    else:
+        dot_match = _DOT_INT_MACROS.fullmatch(stripped)
+        if dot_match is None:
+            return None
+        parts = [dot_match.group(1), dot_match.group(2), dot_match.group(3)]
+
+    if len(parts) != 3:
+        return None
+    return parts
+
+
+@beartype
+def _parse_macro_grams(raw: str) -> int | None:
+    """Разобрать целое число граммов; дробь (1,5 / 1.5) — ошибка."""
+    value = raw.strip()
+    if value in {"", "-"}:
+        return None
+    number = float(value.replace(",", "."))
+    as_int = int(number)
+    if abs(number - as_int) > 1e-9:
+        return None
+    return as_int
+
+
+@beartype
+def parse_macros_line(text: str) -> ParsedMacros | None:
+    """Разобрать БЖУ: «1 1 1», «1,1,1», «1.1.1», «1;1;1» (только целые граммы)."""
+    parts = _split_macros_parts(text)
+    if parts is None:
+        return None
+    try:
+        proteins = _parse_macro_grams(parts[0])
+        fats = _parse_macro_grams(parts[1])
+        carbs = _parse_macro_grams(parts[2])
+        if proteins is None or fats is None or carbs is None:
+            return None
+        return ParsedMacros(proteins=proteins, fats=fats, carbs=carbs)
+    except (ValidationError, ValueError, TypeError):
         return None
 
 

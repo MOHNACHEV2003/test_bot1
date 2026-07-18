@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, time, timedelta
 
 from beartype import beartype
 from sqlalchemy import select
@@ -121,6 +121,148 @@ async def update_user_utc_offset(
 
 
 @beartype
+def daily_entry_has_data(entry: DailyEntry) -> bool:
+    """Есть ли в записи вес или хотя бы одно поле БЖУ."""
+    return (
+        entry.weight is not None
+        or entry.proteins is not None
+        or entry.fats is not None
+        or entry.carbs is not None
+    )
+
+
+@beartype
+async def list_daily_entries_for_day(
+    session: AsyncSession,
+    user_id: int,
+    day_start: datetime,
+    day_end: datetime,
+) -> list[DailyEntry]:
+    """Все записи пользователя за локальный день (по возрастанию id)."""
+    result = await session.execute(
+        select(DailyEntry)
+        .where(
+            DailyEntry.user_id == user_id,
+            DailyEntry.datetime_ >= day_start,
+            DailyEntry.datetime_ < day_end,
+        )
+        .order_by(DailyEntry.id.asc())
+    )
+    return list(result.scalars().all())
+
+
+@beartype
+async def count_daily_entries_for_day(
+    session: AsyncSession,
+    user_id: int,
+    day_start: datetime,
+    day_end: datetime,
+) -> int:
+    """Сколько записей у пользователя в полуинтервале [day_start, day_end)."""
+    rows = await list_daily_entries_for_day(session, user_id, day_start, day_end)
+    return len(rows)
+
+
+@beartype
+async def get_daily_entry_for_day(
+    session: AsyncSession,
+    user_id: int,
+    day_start: datetime,
+    day_end: datetime,
+) -> DailyEntry | None:
+    """Единственная запись за день после слияния дублей; None если пусто."""
+    rows = await list_daily_entries_for_day(session, user_id, day_start, day_end)
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return rows[0]
+    # На всякий случай сливаем старые дубли в одну строку.
+    return await _merge_day_rows(session, rows)
+
+
+@beartype
+async def _merge_day_rows(session: AsyncSession, rows: list[DailyEntry]) -> DailyEntry:
+    """Оставить первую запись, перенести в неё актуальные поля, удалить остальные."""
+    primary = rows[0]
+    for other in rows[1:]:
+        if other.weight is not None:
+            primary.weight = other.weight
+        if other.proteins is not None or other.fats is not None or other.carbs is not None:
+            primary.proteins = other.proteins
+            primary.fats = other.fats
+            primary.carbs = other.carbs
+            primary.kkals = other.kkals
+        await session.delete(other)
+    await session.flush()
+    return primary
+
+
+@beartype
+async def upsert_daily_entry(
+    session: AsyncSession,
+    user_id: int,
+    day_start: datetime,
+    day_end: datetime,
+    entry_datetime: datetime,
+    *,
+    weight: float | None = None,
+    set_weight: bool = False,
+    proteins: int | None = None,
+    fats: int | None = None,
+    carbs: int | None = None,
+    set_macros: bool = False,
+) -> DailyEntry:
+    """Создать или обновить единственную запись за день (вес и/или БЖУ)."""
+    if not set_weight and not set_macros:
+        msg = "upsert_daily_entry: нужен set_weight и/или set_macros"
+        raise ValueError(msg)
+
+    rows = await list_daily_entries_for_day(session, user_id, day_start, day_end)
+    try:
+        if not rows:
+            entry = DailyEntry(
+                user_id=user_id,
+                weight=weight if set_weight else None,
+                proteins=proteins if set_macros else None,
+                fats=fats if set_macros else None,
+                carbs=carbs if set_macros else None,
+                kkals=calc_kkals_from_macros(proteins, fats, carbs) if set_macros else None,
+                datetime_=entry_datetime,
+            )
+            session.add(entry)
+        else:
+            entry = await _merge_day_rows(session, rows) if len(rows) > 1 else rows[0]
+            entry.datetime_ = entry_datetime
+            if set_weight:
+                entry.weight = weight
+            if set_macros:
+                entry.proteins = proteins
+                entry.fats = fats
+                entry.carbs = carbs
+                entry.kkals = calc_kkals_from_macros(proteins, fats, carbs)
+
+        await session.commit()
+        await session.refresh(entry)
+    except Exception:
+        await session.rollback()
+        logger.exception("Ошибка upsert записи user_id=%s", user_id)
+        raise
+
+    logger.info(
+        "Upsert записи id=%s user_id=%s weight=%s proteins=%s fats=%s carbs=%s kkals=%s datetime=%s",
+        entry.id,
+        entry.user_id,
+        entry.weight,
+        entry.proteins,
+        entry.fats,
+        entry.carbs,
+        entry.kkals,
+        entry.datetime_,
+    )
+    return entry
+
+
+@beartype
 async def save_daily_entry(
     session: AsyncSession,
     user_id: int,
@@ -130,7 +272,31 @@ async def save_daily_entry(
     carbs: int | None = None,
     entry_datetime: datetime | None = None,
 ) -> DailyEntry:
-    """Сохранить дневную запись; ккал считаются из БЖУ автоматически."""
+    """Сохранить дневную запись; при указанной дате — upsert на этот день."""
+    if entry_datetime is not None:
+        tzinfo = entry_datetime.tzinfo
+        day = entry_datetime.date()
+        day_start = datetime.combine(day, time.min, tzinfo=tzinfo)
+        day_end = day_start + timedelta(days=1)
+        set_weight = weight is not None
+        set_macros = proteins is not None or fats is not None or carbs is not None
+        if not set_weight and not set_macros:
+            msg = "Нужно хотя бы вес или БЖУ"
+            raise ValueError(msg)
+        return await upsert_daily_entry(
+            session,
+            user_id,
+            day_start,
+            day_end,
+            entry_datetime,
+            weight=weight,
+            set_weight=set_weight,
+            proteins=proteins,
+            fats=fats,
+            carbs=carbs,
+            set_macros=set_macros,
+        )
+
     kkals = calc_kkals_from_macros(proteins, fats, carbs)
     entry = DailyEntry(
         user_id=user_id,
@@ -140,8 +306,6 @@ async def save_daily_entry(
         carbs=carbs,
         kkals=kkals,
     )
-    if entry_datetime is not None:
-        entry.datetime_ = entry_datetime
     session.add(entry)
     try:
         await session.commit()

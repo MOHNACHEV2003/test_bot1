@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from beartype import beartype
 
@@ -76,3 +76,12 @@ def local_yesterday(offset_minutes: int) -> date:
 def format_date_ru(value: date) -> str:
     """Дата для сообщений пользователю: ДД.ММ.ГГГГ."""
     return value.strftime("%d.%m.%Y")
+
+
+@beartype
+def local_day_bounds(chosen: date, offset_minutes: int) -> tuple[datetime, datetime]:
+    """Начало выбранного дня и начало следующего в поясе пользователя."""
+    tz = timezone_from_offset(offset_minutes)
+    day_start = datetime.combine(chosen, time.min, tzinfo=tz)
+    day_end = datetime.combine(chosen + timedelta(days=1), time.min, tzinfo=tz)
+    return day_start, day_end

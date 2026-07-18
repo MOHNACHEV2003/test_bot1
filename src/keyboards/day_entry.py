@@ -39,6 +39,12 @@ class DayDayCb(CallbackData, prefix="day_day"):
     day: int
 
 
+class DayMetricCb(CallbackData, prefix="day_metric"):
+    """Callback выбора типа записи: weight | macros."""
+
+    action: str
+
+
 _MONTH_LABELS_RU: tuple[str, ...] = (
     "Янв",
     "Фев",
@@ -156,6 +162,33 @@ def day_inline_keyboard(year: int, month: int) -> InlineKeyboardMarkup:
             row = []
     if row:
         rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@beartype
+def metric_choice_inline_keyboard(*, show_back_to_cabinet: bool) -> InlineKeyboardMarkup:
+    """Кнопки: вес / БЖУ; «В личный кабинет» — только если за день уже есть данные."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="⚖️ Вес",
+                callback_data=DayMetricCb(action="weight").pack(),
+            ),
+            InlineKeyboardButton(
+                text="🍽 Б Ж У",
+                callback_data=DayMetricCb(action="macros").pack(),
+            ),
+        ]
+    ]
+    if show_back_to_cabinet:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👤 В личный кабинет",
+                    callback_data=DayMetricCb(action="cabinet").pack(),
+                )
+            ]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
