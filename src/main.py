@@ -5,6 +5,7 @@ import logging
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand
 from beartype import beartype
@@ -19,6 +20,36 @@ from src.middlewares.registration_gate import RegistrationGateMiddleware
 
 logger = logging.getLogger(__name__)
 
+_BOT_COMMANDS: list[BotCommand] = [
+    BotCommand(command="start", description="Старт / регистрация"),
+    BotCommand(command="add_date", description="Добавить дату"),
+    BotCommand(command="reset", description="Админ: удалить мой профиль"),
+]
+
+
+@beartype
+async def _set_commands_with_retry(bot: Bot, *, attempts: int = 5) -> None:
+    """Зарегистрировать команды меню; при сетевом сбое — несколько попыток."""
+    delay_sec = 1.0
+    last_error: TelegramNetworkError | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            await bot.set_my_commands(_BOT_COMMANDS)
+            return
+        except TelegramNetworkError as exc:
+            last_error = exc
+            logger.warning(
+                "Нет связи с Telegram API при старте (попытка %s/%s): %s",
+                attempt,
+                attempts,
+                exc,
+            )
+            if attempt < attempts:
+                await asyncio.sleep(delay_sec)
+                delay_sec = min(delay_sec * 2.0, 16.0)
+    if last_error is not None:
+        raise last_error
+
 
 @beartype
 async def run_bot() -> None:
@@ -29,13 +60,6 @@ async def run_bot() -> None:
 
     session = AiohttpSession(proxy=settings.proxy_url) if settings.proxy_url else AiohttpSession()
     bot = Bot(token=settings.bot_token, session=session)
-    await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="Старт / регистрация"),
-            BotCommand(command="add_date", description="Добавить дату"),
-            BotCommand(command="reset", description="Админ: удалить мой профиль"),
-        ]
-    )
     # MemoryStorage хранит шаги FSM (регистрация) в памяти процесса
     dispatcher = Dispatcher(storage=MemoryStorage())
     # Центральный шлюз: незарегистрированным — только регистрация и /reset
@@ -49,6 +73,7 @@ async def run_bot() -> None:
     dispatcher.include_router(weight_router)
 
     try:
+        await _set_commands_with_retry(bot)
         if settings.proxy_url:
             logger.info("Бот запускается (polling) через прокси...")
         else:
@@ -68,8 +93,15 @@ def main() -> None:
     )
     try:
         asyncio.run(run_bot())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         logger.info("Бот остановлен.")
+    except SystemExit:
+        logger.info("Бот остановлен.")
+    except TelegramNetworkError:
+        logger.exception(
+            "Не удалось подключиться к Telegram API. "
+            "Проверьте интернет/прокси и запустите снова."
+        )
 
 
 if __name__ == "__main__":

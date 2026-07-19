@@ -42,7 +42,7 @@ from src.keyboards.registration import (
     register_reply_keyboard,
     sex_inline_keyboard,
 )
-from src.nutrition.calorie_target import calc_target_kcal
+from src.nutrition.calorie_target import calc_nutrition_targets
 from src.parsing.registration import parse_age, parse_height, parse_name, parse_weight
 from src.timezones import MOSCOW_UTC_OFFSET_MINUTES
 
@@ -196,21 +196,22 @@ def _build_full_summary(
 
 
 @beartype
-def _build_target_kcal_message(*, target_kcal: int, goal: Goal) -> str:
-    """Пояснение к расчёту целевых килокалорий."""
-    if goal is Goal.LOSE_WEIGHT:
-        goal_note = "для похудения целевые ккал чуть ниже поддерживающего уровня (−150)."
-    elif goal is Goal.GAIN_MUSCLE:
-        goal_note = "для набора массы целевые ккал чуть выше поддерживающего уровня (+150)."
-    else:
-        goal_note = "для вашей цели оставляем поддерживающий уровень без сдвига."
-
+def _build_target_kcal_message(
+    *,
+    target_kcal: int,
+    proteins_g: int,
+    fats_g: int,
+    carbs_g: int,
+) -> str:
+    """Краткая рекомендация по ккал и БЖУ со ссылкой на «О боте»."""
     return (
         "Любой организм нуждается в ресурсах, для поддержания организма вам необходимо:\n\n"
-        f"🔥 около {target_kcal} ккал в сутки.\n\n"
-        "Мы посчитали основной обмен (формула Миффлина–Сан Жеора), "
-        "учли ваш образ жизни "
-        f"и цель: {goal_note}"
+        f"🔥 около {target_kcal} ккал в сутки.\n"
+        f"🥩 Белки: {proteins_g} г\n"
+        f"🥑 Жиры: {fats_g} г\n"
+        f"🍞 Углеводы: {carbs_g} г\n\n"
+        "Вся логика расчёта и рекомендаций описана в разделе «О боте» — "
+        "обязательно прочитайте!"
     )
 
 
@@ -572,7 +573,7 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
         return
 
     weight_f = float(weight_kg)
-    target = calc_target_kcal(
+    targets = calc_nutrition_targets(
         weight_kg=weight_f,
         height_cm=height_cm,
         age=age,
@@ -595,7 +596,7 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
                 weight_kg=weight_f,
                 height_cm=height_cm,
                 has_bad_habits=has_bad_habits,
-                target_kcal=target,
+                target_kcal=targets.target_kcal,
             )
     except Exception:
         logger.exception("Не удалось сохранить фазу 2 telegram_id=%s", telegram_id)
@@ -636,15 +637,24 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
     await message.bot.send_message(chat_id=message.chat.id, text=full_summary)
     await message.bot.send_message(
         chat_id=message.chat.id,
-        text=_build_target_kcal_message(target_kcal=target, goal=goal),
+        text=_build_target_kcal_message(
+            target_kcal=targets.target_kcal,
+            proteins_g=targets.proteins_g,
+            fats_g=targets.fats_g,
+            carbs_g=targets.carbs_g,
+        ),
         reply_markup=main_menu_keyboard(),
     )
     await state.clear()
     logger.info(
-        "Регистрация полностью завершена: user_id=%s telegram_id=%s target_kcal=%s",
+        "Регистрация полностью завершена: user_id=%s telegram_id=%s target_kcal=%s "
+        "P=%s F=%s C=%s",
         saved.id,
         telegram_id,
-        target,
+        targets.target_kcal,
+        targets.proteins_g,
+        targets.fats_g,
+        targets.carbs_g,
     )
 
 

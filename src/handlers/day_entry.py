@@ -7,7 +7,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from beartype import beartype
 
 from src.db.models import DailyEntry, User
@@ -19,7 +19,11 @@ from src.db.repository import (
     update_user_utc_offset,
 )
 from src.db.session import get_session_factory
-from src.keyboards.cabinet import cabinet_inline_keyboard, format_cabinet_text
+from src.keyboards.cabinet import (
+    preserve_cabinet_message_ids,
+    publish_cabinet_card,
+    restore_cabinet_message_ids,
+)
 from src.keyboards.day_entry import (
     DayDateMenuCb,
     DayDayCb,
@@ -56,6 +60,7 @@ _ENTRY_DATE_KEY = "entry_date"
 _UTC_OFFSET_KEY = "utc_offset_minutes"
 _CUSTOM_YEAR_KEY = "custom_year"
 _CUSTOM_MONTH_KEY = "custom_month"
+_DAY_MSG_IDS_KEY = "day_entry_message_ids"
 
 _WEIGHT_HELP = (
     "Введите вес в кг (число, можно с запятой или точкой).\n"
@@ -92,6 +97,57 @@ def _callback_message(callback: CallbackQuery) -> Message | None:
 
 
 @beartype
+async def _track_day_message(state: FSMContext, message_id: int) -> None:
+    """Запомнить id сообщения, чтобы удалить при выходе в ЛК."""
+    data = await state.get_data()
+    raw = data.get(_DAY_MSG_IDS_KEY, [])
+    tracked: list[int] = (
+        [item for item in raw if isinstance(item, int)] if isinstance(raw, list) else []
+    )
+    if message_id not in tracked:
+        tracked.append(message_id)
+    await state.update_data({_DAY_MSG_IDS_KEY: tracked})
+
+
+@beartype
+async def _collect_day_message_ids(state: FSMContext) -> list[int]:
+    """Собрать накопленные id вспомогательных сообщений записи."""
+    data = await state.get_data()
+    raw = data.get(_DAY_MSG_IDS_KEY, [])
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, int)]
+
+
+@beartype
+async def _delete_message_ids(bot: Bot, chat_id: int, message_ids: list[int]) -> None:
+    """Удалить список сообщений пакетами (best effort)."""
+    if not message_ids:
+        return
+    unique_ids = sorted(set(message_ids))
+    chunk_size = 100
+    for offset in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[offset : offset + chunk_size]
+        try:
+            await bot.delete_messages(chat_id=chat_id, message_ids=chunk)
+        except Exception:
+            logger.debug(
+                "Пакетное удаление day_entry не удалось chat_id=%s (%s шт.)",
+                chat_id,
+                len(chunk),
+            )
+            for message_id in chunk:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=message_id)
+                except Exception:
+                    logger.debug(
+                        "Не удалось удалить message_id=%s chat_id=%s",
+                        message_id,
+                        chat_id,
+                    )
+
+
+@beartype
 async def _delete_prompt_message(msg: Message) -> None:
     """Удалить промпт-сообщение; если нельзя — хотя бы убрать кнопки."""
     try:
@@ -105,6 +161,36 @@ async def _delete_prompt_message(msg: Message) -> None:
                 "Не удалось убрать кнопки у message_id=%s",
                 msg.message_id,
             )
+
+
+@beartype
+async def _answer_tracked(
+    message: Message,
+    state: FSMContext,
+    text: str,
+    *,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    parse_mode: str | None = None,
+) -> Message:
+    """Ответить в чат и запомнить id для очистки."""
+    sent = await message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+    await _track_day_message(state, sent.message_id)
+    return sent
+
+
+@beartype
+async def _bot_send_tracked(
+    bot: Bot,
+    chat_id: int,
+    state: FSMContext,
+    text: str,
+    *,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message:
+    """Отправить сообщение от бота и запомнить id для очистки."""
+    sent = await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+    await _track_day_message(state, sent.message_id)
+    return sent
 
 
 @beartype
@@ -202,13 +288,17 @@ async def begin_day_setup(
     db_user: User,
 ) -> None:
     """Открыть конструктор даты (при отсутствии TZ в профиле — сначала пояс)."""
+    cabinet_ids = await preserve_cabinet_message_ids(state)
     await state.clear()
+    await restore_cabinet_message_ids(state, cabinet_ids)
 
     if db_user.utc_offset_minutes is None:
         await state.set_state(DayEntryStates.waiting_timezone)
-        await bot.send_message(
-            chat_id=chat_id,
-            text=(
+        await _bot_send_tracked(
+            bot,
+            chat_id,
+            state,
+            (
                 "В профиле ещё нет часового пояса.\n"
                 "Выберите пояс кнопкой ниже "
                 "(или /reset и пройдите регистрацию заново — там тоже будет этот шаг)."
@@ -262,9 +352,11 @@ async def _send_date_menu(
     today = local_today(offset_minutes)
     yesterday = local_yesterday(offset_minutes)
     await state.set_state(DayEntryStates.waiting_date_menu)
-    await bot.send_message(
-        chat_id=chat_id,
-        text=date_menu_prompt(format_date_ru(today), format_date_ru(yesterday)),
+    await _bot_send_tracked(
+        bot,
+        chat_id,
+        state,
+        date_menu_prompt(format_date_ru(today), format_date_ru(yesterday)),
         reply_markup=date_menu_inline_keyboard(),
     )
 
@@ -299,7 +391,10 @@ async def _finish_date_selection(
     msg = _callback_message(callback)
     if msg is not None:
         await callback.answer()
-        await msg.answer(
+        await _track_day_message(state, msg.message_id)
+        await _answer_tracked(
+            msg,
+            state,
             text,
             reply_markup=metric_choice_inline_keyboard(show_back_to_cabinet=show_back),
         )
@@ -340,20 +435,50 @@ async def _read_entry_session(
 async def _offer_metric_choice_again(message: Message, state: FSMContext, chosen: date) -> None:
     """После сохранения снова предложить Вес / БЖУ и выход в ЛК."""
     await state.set_state(DayEntryStates.waiting_metric_choice)
-    await message.answer(
+    await _answer_tracked(
+        message,
+        state,
         f"Можно изменить данные за {format_date_ru(chosen)} или вернуться в ЛК.",
         reply_markup=metric_choice_inline_keyboard(show_back_to_cabinet=True),
     )
 
 
 @beartype
-async def _send_cabinet_card(message: Message, user: User) -> None:
-    """Показать карточку личного кабинета."""
-    await message.answer(
-        format_cabinet_text(user, _days_since_registration(user.created_at)),
-        parse_mode="HTML",
-        reply_markup=cabinet_inline_keyboard(),
+async def _return_to_cabinet(callback: CallbackQuery, state: FSMContext) -> None:
+    """Удалить вспомогательные сообщения записи и старые ЛК; показать новую карточку."""
+    msg = _callback_message(callback)
+    if msg is not None:
+        await _track_day_message(state, msg.message_id)
+
+    day_message_ids = await _collect_day_message_ids(state)
+    bot = msg.bot if msg is not None else None
+    chat_id = msg.chat.id if msg is not None else None
+
+    await callback.answer()
+
+    if bot is None or chat_id is None:
+        await state.clear()
+        return
+
+    db_user = await _load_registered_user(callback.from_user.id)
+    if db_user is None:
+        await _delete_message_ids(bot, chat_id, day_message_ids)
+        await state.clear()
+        await bot.send_message(chat_id, "Сначала /start и регистрация.")
+        return
+
+    await publish_cabinet_card(
+        bot,
+        chat_id,
+        state,
+        db_user,
+        _days_since_registration(db_user.created_at),
+        also_delete_message_ids=day_message_ids,
     )
+    # Оставляем в FSM только id новой карточки ЛК.
+    cabinet_ids = await preserve_cabinet_message_ids(state)
+    await state.clear()
+    await restore_cabinet_message_ids(state, cabinet_ids)
 
 
 @router.callback_query(StateFilter(DayEntryStates.waiting_metric_choice), DayMetricCb.filter())
@@ -367,33 +492,25 @@ async def process_metric_choice(
     msg = _callback_message(callback)
 
     if callback_data.action == "cabinet":
-        await callback.answer()
-        if msg is not None:
-            await msg.edit_reply_markup(reply_markup=None)
-        await state.clear()
-        db_user = await _load_registered_user(callback.from_user.id)
-        if db_user is None:
-            if msg is not None:
-                await msg.answer("Сначала /start и регистрация.")
-            return
-        if msg is not None:
-            await _send_cabinet_card(msg, db_user)
+        await _return_to_cabinet(callback, state)
         return
 
     if callback_data.action == "weight":
         await state.set_state(DayEntryStates.waiting_weight)
         await callback.answer()
         if msg is not None:
-            await msg.edit_reply_markup(reply_markup=None)
-            await msg.answer(_WEIGHT_HELP)
+            await _track_day_message(state, msg.message_id)
+            await _answer_tracked(msg, state, _WEIGHT_HELP)
+            await _delete_prompt_message(msg)
         return
 
     if callback_data.action == "macros":
         await state.set_state(DayEntryStates.waiting_macros)
         await callback.answer()
         if msg is not None:
-            await msg.edit_reply_markup(reply_markup=None)
-            await msg.answer(_MACROS_HELP)
+            await _track_day_message(state, msg.message_id)
+            await _answer_tracked(msg, state, _MACROS_HELP)
+            await _delete_prompt_message(msg)
         return
 
     await callback.answer("Неизвестный выбор.", show_alert=True)
@@ -403,28 +520,38 @@ async def process_metric_choice(
 @beartype
 async def process_weight_only(message: Message, state: FSMContext) -> None:
     """Принять вес (float) и обновить единственную запись на выбранную дату."""
+    await _track_day_message(state, message.message_id)
+
     if message.text is None:
-        await message.answer(_WEIGHT_HELP)
+        await _answer_tracked(message, state, _WEIGHT_HELP)
         return
     if message.text.startswith("/"):
-        await message.answer("Сейчас жду вес. Чтобы сменить дату — /add_date или ЛК.\n\n" + _WEIGHT_HELP)
+        await _answer_tracked(
+            message,
+            state,
+            "Сейчас жду вес. Чтобы сменить дату — /add_date или ЛК.\n\n" + _WEIGHT_HELP,
+        )
         return
 
     weight = parse_weight_kg(message.text)
     if weight is None:
-        await message.answer("Не понял вес.\n\n" + _WEIGHT_HELP)
+        await _answer_tracked(message, state, "Не понял вес.\n\n" + _WEIGHT_HELP)
         return
 
     session_data = await _read_entry_session(state)
     if session_data is None:
-        await message.answer("Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.")
+        await _answer_tracked(
+            message,
+            state,
+            "Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.",
+        )
         await state.clear()
         return
 
     chosen, offset_minutes = session_data
     telegram_user = message.from_user
     if telegram_user is None:
-        await message.answer("Не удалось определить пользователя.")
+        await _answer_tracked(message, state, "Не удалось определить пользователя.")
         return
 
     entry_dt = _entry_datetime(chosen, offset_minutes)
@@ -434,7 +561,7 @@ async def process_weight_only(message: Message, state: FSMContext) -> None:
         async with session_factory() as session:
             db_user = await get_user_by_telegram_id(session, telegram_user.id)
             if db_user is None:
-                await message.answer("Сначала /start и регистрация.")
+                await _answer_tracked(message, state, "Сначала /start и регистрация.")
                 await state.clear()
                 return
             entry = await upsert_daily_entry(
@@ -452,7 +579,11 @@ async def process_weight_only(message: Message, state: FSMContext) -> None:
             telegram_user.id,
             chosen.isoformat(),
         )
-        await message.answer("Не удалось сохранить. Проверьте число и попробуйте ещё раз.")
+        await _answer_tracked(
+            message,
+            state,
+            "Не удалось сохранить. Проверьте число и попробуйте ещё раз.",
+        )
         return
 
     logger.info(
@@ -462,7 +593,11 @@ async def process_weight_only(message: Message, state: FSMContext) -> None:
         chosen.isoformat(),
         weight,
     )
-    await message.answer(f"Вес {weight} кг за {format_date_ru(chosen)} сохранён.")
+    await _answer_tracked(
+        message,
+        state,
+        f"Вес {weight} кг за {format_date_ru(chosen)} сохранён.",
+    )
     await _offer_metric_choice_again(message, state, chosen)
 
 
@@ -470,30 +605,38 @@ async def process_weight_only(message: Message, state: FSMContext) -> None:
 @beartype
 async def process_macros_only(message: Message, state: FSMContext) -> None:
     """Принять БЖУ и обновить единственную запись на выбранную дату."""
+    await _track_day_message(state, message.message_id)
+
     if message.text is None:
-        await message.answer(_MACROS_HELP)
+        await _answer_tracked(message, state, _MACROS_HELP)
         return
     if message.text.startswith("/"):
-        await message.answer(
-            "Сейчас жду БЖУ. Чтобы сменить дату — /add_date или ЛК.\n\n" + _MACROS_HELP
+        await _answer_tracked(
+            message,
+            state,
+            "Сейчас жду БЖУ. Чтобы сменить дату — /add_date или ЛК.\n\n" + _MACROS_HELP,
         )
         return
 
     parsed = parse_macros_line(message.text)
     if parsed is None:
-        await message.answer("Не понял формат БЖУ.\n\n" + _MACROS_HELP)
+        await _answer_tracked(message, state, "Не понял формат БЖУ.\n\n" + _MACROS_HELP)
         return
 
     session_data = await _read_entry_session(state)
     if session_data is None:
-        await message.answer("Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.")
+        await _answer_tracked(
+            message,
+            state,
+            "Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.",
+        )
         await state.clear()
         return
 
     chosen, offset_minutes = session_data
     telegram_user = message.from_user
     if telegram_user is None:
-        await message.answer("Не удалось определить пользователя.")
+        await _answer_tracked(message, state, "Не удалось определить пользователя.")
         return
 
     entry_dt = _entry_datetime(chosen, offset_minutes)
@@ -503,7 +646,7 @@ async def process_macros_only(message: Message, state: FSMContext) -> None:
         async with session_factory() as session:
             db_user = await get_user_by_telegram_id(session, telegram_user.id)
             if db_user is None:
-                await message.answer("Сначала /start и регистрация.")
+                await _answer_tracked(message, state, "Сначала /start и регистрация.")
                 await state.clear()
                 return
             entry = await upsert_daily_entry(
@@ -523,7 +666,11 @@ async def process_macros_only(message: Message, state: FSMContext) -> None:
             telegram_user.id,
             chosen.isoformat(),
         )
-        await message.answer("Не удалось сохранить. Проверьте числа и попробуйте ещё раз.")
+        await _answer_tracked(
+            message,
+            state,
+            "Не удалось сохранить. Проверьте числа и попробуйте ещё раз.",
+        )
         return
 
     logger.info(
@@ -537,9 +684,11 @@ async def process_macros_only(message: Message, state: FSMContext) -> None:
         entry.kkals,
     )
     kkals_text = "—" if entry.kkals is None else str(entry.kkals)
-    await message.answer(
+    await _answer_tracked(
+        message,
+        state,
         f"БЖУ за {format_date_ru(chosen)}: "
-        f"{parsed.proteins}/{parsed.fats}/{parsed.carbs} · ккал {kkals_text}."
+        f"{parsed.proteins}/{parsed.fats}/{parsed.carbs} · ккал {kkals_text}.",
     )
     await _offer_metric_choice_again(message, state, chosen)
 
@@ -579,8 +728,13 @@ async def process_timezone(
         logger.error("Нет сообщения/bot после выбора TZ telegram_id=%s", telegram_id)
         return
 
-    await msg.edit_reply_markup(reply_markup=None)
-    await msg.answer(f"Часовой пояс сохранён: {format_utc_offset(offset)}.")
+    await _track_day_message(state, msg.message_id)
+    await _answer_tracked(
+        msg,
+        state,
+        f"Часовой пояс сохранён: {format_utc_offset(offset)}.",
+    )
+    await _delete_prompt_message(msg)
     await _send_date_menu(
         bot=msg.bot,
         chat_id=msg.chat.id,
@@ -637,7 +791,10 @@ async def process_date_menu(
         await state.set_state(DayEntryStates.waiting_custom_year)
         await callback.answer()
         if msg is not None:
-            await msg.answer(
+            await _track_day_message(state, msg.message_id)
+            await _answer_tracked(
+                msg,
+                state,
                 f"{custom_date_progress(None, None)}\nВыберите год:",
                 reply_markup=year_inline_keyboard(_custom_years(offset)),
             )
@@ -672,11 +829,14 @@ async def process_custom_year(
     await callback.answer()
     msg = _callback_message(callback)
     if msg is not None:
-        await msg.edit_reply_markup(reply_markup=None)
-        await msg.answer(
+        await _track_day_message(state, msg.message_id)
+        await _answer_tracked(
+            msg,
+            state,
             f"{custom_date_progress(callback_data.year, None)}\nВыберите месяц:",
             reply_markup=month_inline_keyboard(),
         )
+        await _delete_prompt_message(msg)
 
 
 @router.callback_query(StateFilter(DayEntryStates.waiting_custom_month), DayMonthCb.filter())
@@ -703,11 +863,14 @@ async def process_custom_month(
     await callback.answer()
     msg = _callback_message(callback)
     if msg is not None:
-        await msg.edit_reply_markup(reply_markup=None)
-        await msg.answer(
+        await _track_day_message(state, msg.message_id)
+        await _answer_tracked(
+            msg,
+            state,
             f"{custom_date_progress(raw_year, callback_data.month)}\nВыберите день:",
             reply_markup=day_inline_keyboard(raw_year, callback_data.month),
         )
+        await _delete_prompt_message(msg)
 
 
 @router.callback_query(StateFilter(DayEntryStates.waiting_custom_day), DayDayCb.filter())
