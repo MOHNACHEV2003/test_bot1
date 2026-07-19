@@ -62,8 +62,23 @@ _SUPPORT_HINT = (
     "(Меню → Поддержка) ❗\n\n"
 )
 _PHASE2_INTRO = (
-    "Мы помогаем достигать поставленных целей. "
-    "Расскажите о себе чуть больше, ещё 3 кратких вопроса."
+    "Цель, которую вы определили для себя, более чем выполнима!\n"
+    "Пожалуйста, расскажите нам о себе чуть больше,\n"
+    "ещё 3 кратких вопроса"
+)
+_WEIGHT_PROMPT = "Каков ваш вес на текущий момент?"
+_HEIGHT_PROMPT = "Введите ваш рост в сантиметрах"
+_HABITS_PROMPT = (
+    "У вас есть вредные привычки? "
+    "(Речь о курении и алкоголе, частых срывах питания, проблемах со сном)"
+)
+_HABITS_NONE_NOTE = (
+    "Отсутствие вредных привычек — это прекрасно! "
+    "А для нас это означает, что рекомендации будут более точными"
+)
+_HABITS_YES_NOTE = (
+    "Вредные привычки могут некоторым образом искажать результаты и рекомендации, "
+    "в разделе «О боте» мы затронули эту тему и дали пояснения"
 )
 
 
@@ -117,10 +132,10 @@ async def _answer_and_track(
 def _editable_fields_from_data(data: dict[str, object]) -> list[str]:
     """Поля, которые уже есть в FSM и можно исправить."""
     fields: list[str] = []
-    if isinstance(data.get("name"), str):
-        fields.append("name")
     if isinstance(data.get("sex"), str):
         fields.append("sex")
+    if isinstance(data.get("name"), str):
+        fields.append("name")
     age = data.get("age")
     if isinstance(age, int) and not isinstance(age, bool):
         fields.append("age")
@@ -176,7 +191,6 @@ def _build_full_summary(
 ) -> str:
     """Финальная карточка профиля после полной регистрации."""
     summary = (
-        f"Дата регистрации: {registered_on}\n\n"
         f"👤 Имя: {name}\n"
         f"🚶 Образ жизни: {LIFESTYLE_LABELS[lifestyle]}\n"
         f"🎯 Цель: {GOAL_LABELS[goal]}\n"
@@ -185,6 +199,7 @@ def _build_full_summary(
     )
     if is_admin:
         summary += "\n🛡 Роль: администратор"
+    summary += f"\nДата ({registered_on})"
     return summary
 
 
@@ -204,6 +219,7 @@ def _format_registration_date(created_at: object, utc_offset_minutes: int | None
     local_day = aware.astimezone(timezone_from_offset(offset)).date()
     return format_date_ru(local_day)
 
+
 @beartype
 def _build_target_kcal_message(
     *,
@@ -211,16 +227,20 @@ def _build_target_kcal_message(
     proteins_g: int,
     fats_g: int,
     carbs_g: int,
+    has_bad_habits: bool,
 ) -> str:
-    """Краткая рекомендация по ккал и БЖУ со ссылкой на «О боте»."""
+    """Рекомендация по ккал/БЖУ с учётом ответа про привычки."""
+    habits_note = _HABITS_YES_NOTE if has_bad_habits else _HABITS_NONE_NOTE
     return (
-        "Любой организм нуждается в ресурсах, для поддержания организма вам необходимо:\n\n"
+        "С учётом ваших данных и пожеланий, средний объём потребления в сутки "
+        "должен быть примерно таким:\n"
         f"🔥 около {target_kcal} ккал в сутки.\n"
         f"🥩 Белки: {proteins_g} г\n"
         f"🥑 Жиры: {fats_g} г\n"
-        f"🍞 Углеводы: {carbs_g} г\n\n"
-        "Вся логика расчёта и рекомендаций описана в разделе «О боте» — "
-        "обязательно прочитайте!"
+        f"🍞 Углеводы: {carbs_g} г\n"
+        f"{habits_note}\n"
+        "Если у вас остались вопросы к тому, как мы получаем значения, "
+        "в нижнем меню есть кнопка «О боте» — там мы ответили на большинство вопросов"
     )
 
 
@@ -335,7 +355,7 @@ async def _ask_weight(message: Message, state: FSMContext) -> None:
     await _answer_and_track(
         message,
         state,
-        "Введите текущий вес в кг (например: 72.5).",
+        _WEIGHT_PROMPT,
         reply_markup=greeting_edit_inline_keyboard(),
     )
 
@@ -351,8 +371,12 @@ async def _resume_after_edit(message: Message, state: FSMContext, return_state: 
             message,
             state,
             "Продолжите регистрацию — укажите пол:",
-            reply_markup=sex_inline_keyboard(with_edit=True),
+            reply_markup=sex_inline_keyboard(),
         )
+        return
+    if return_state == RegistrationStates.waiting_name.state:
+        await state.set_state(RegistrationStates.waiting_name)
+        await _answer_and_track(message, state, "Продолжите регистрацию — напишите имя:")
         return
     if return_state == RegistrationStates.waiting_age.state:
         await state.set_state(RegistrationStates.waiting_age)
@@ -363,7 +387,7 @@ async def _resume_after_edit(message: Message, state: FSMContext, return_state: 
         await _answer_and_track(
             message,
             state,
-            "Продолжите регистрацию — выберите образ жизни:",
+            "Продолжите регистрацию — насколько вы активный человек?",
             reply_markup=lifestyle_inline_keyboard(with_edit=True),
         )
         return
@@ -372,7 +396,7 @@ async def _resume_after_edit(message: Message, state: FSMContext, return_state: 
         await _answer_and_track(
             message,
             state,
-            "Продолжите регистрацию — выберите цель:",
+            "Продолжите регистрацию — какую цель вы бы предложили для себя?",
             reply_markup=goal_inline_keyboard(with_edit=True),
         )
         return
@@ -381,7 +405,7 @@ async def _resume_after_edit(message: Message, state: FSMContext, return_state: 
         await _answer_and_track(
             message,
             state,
-            "Продолжите регистрацию — введите вес в кг:",
+            "Продолжите регистрацию — каков ваш вес?",
             reply_markup=greeting_edit_inline_keyboard(),
         )
         return
@@ -390,7 +414,7 @@ async def _resume_after_edit(message: Message, state: FSMContext, return_state: 
         await _answer_and_track(
             message,
             state,
-            "Продолжите регистрацию — введите рост в см:",
+            "Продолжите регистрацию — введите рост в сантиметрах:",
             reply_markup=greeting_edit_inline_keyboard(),
         )
         return
@@ -408,7 +432,7 @@ async def _resume_after_edit(message: Message, state: FSMContext, return_state: 
     await _answer_and_track(
         message,
         state,
-        "Продолжите регистрацию — выберите образ жизни:",
+        "Продолжите регистрацию — насколько вы активный человек?",
         reply_markup=lifestyle_inline_keyboard(with_edit=True),
     )
 
@@ -527,7 +551,7 @@ async def _finish_phase1(
     await _track_message(state, intro.message_id)
     weight_prompt = await message.bot.send_message(
         chat_id=message.chat.id,
-        text="Введите текущий вес в кг (например: 72.5).",
+        text=_WEIGHT_PROMPT,
         reply_markup=greeting_edit_inline_keyboard(),
     )
     await _track_message(state, weight_prompt.message_id)
@@ -652,6 +676,7 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
             proteins_g=targets.proteins_g,
             fats_g=targets.fats_g,
             carbs_g=targets.carbs_g,
+            has_bad_habits=has_bad_habits,
         ),
         reply_markup=main_menu_keyboard(),
     )
@@ -708,8 +733,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await _answer_and_track(
         message,
         state,
-        "Привет! Я помогу вести учёт питания, веса и тренировок.\n"
-        "Для начала нажмите «Зарегистрироваться».",
+        "Привет! Начать очень просто — жми «Зарегистрироваться»",
         reply_markup=register_reply_keyboard(),
     )
 
@@ -753,7 +777,7 @@ async def cmd_reset(message: Message, state: FSMContext) -> None:
 @router.message(F.text == REGISTER_BUTTON_TEXT)
 @beartype
 async def start_registration(message: Message, state: FSMContext) -> None:
-    """Начать опрос: имя → пол → возраст → образ жизни → цель."""
+    """Начать опрос: пол → имя → возраст → образ жизни → цель."""
     user = message.from_user
     if user is None:
         await message.answer("Не удалось определить пользователя.")
@@ -779,19 +803,46 @@ async def start_registration(message: Message, state: FSMContext) -> None:
                 return
 
     await _track_message(state, message.message_id)
-    await state.set_state(RegistrationStates.waiting_name)
+    await state.set_state(RegistrationStates.waiting_sex)
+    # Inline М/Ж сразу в том же сообщении (edit после ReplyKeyboardRemove кнопки не показывает)
     await _answer_and_track(
         message,
         state,
-        "Как вас зовут? Напишите имя (например: Анна).",
-        reply_markup=ReplyKeyboardRemove(),
+        "Отлично! Укажите пол:",
+        reply_markup=sex_inline_keyboard(),
     )
+
+
+@router.callback_query(StateFilter(RegistrationStates.waiting_sex), RegSexCb.filter())
+@beartype
+async def process_sex(callback: CallbackQuery, callback_data: RegSexCb, state: FSMContext) -> None:
+    """Принять пол и спросить имя."""
+    try:
+        sex = Sex(callback_data.value)
+    except ValueError:
+        await callback.answer("Некорректный выбор.", show_alert=True)
+        return
+
+    await state.update_data(sex=sex.value)
+    await callback.answer()
+    msg = _callback_message(callback)
+    if msg is not None:
+        await _track_message(state, msg.message_id)
+        await msg.edit_reply_markup(reply_markup=None)
+        if await _try_resume_after_edit(msg, state):
+            return
+        await state.set_state(RegistrationStates.waiting_name)
+        # Убрать reply-кнопку «Зарегистрироваться», если она ещё видна
+        sent = await msg.answer("Как вас зовут?", reply_markup=ReplyKeyboardRemove())
+        await _track_message(state, sent.message_id)
+        return
+    await state.set_state(RegistrationStates.waiting_name)
 
 
 @router.message(StateFilter(RegistrationStates.waiting_name), F.text)
 @beartype
 async def process_name(message: Message, state: FSMContext) -> None:
-    """Принять имя и спросить пол."""
+    """Принять имя и спросить возраст."""
     if message.text is None:
         return
     await _track_message(state, message.message_id)
@@ -807,38 +858,8 @@ async def process_name(message: Message, state: FSMContext) -> None:
     await state.update_data(name=name)
     if await _try_resume_after_edit(message, state):
         return
-    await state.set_state(RegistrationStates.waiting_sex)
-    await _answer_and_track(
-        message,
-        state,
-        "Укажите пол:",
-        reply_markup=sex_inline_keyboard(with_edit=True),
-    )
-
-
-@router.callback_query(StateFilter(RegistrationStates.waiting_sex), RegSexCb.filter())
-@beartype
-async def process_sex(callback: CallbackQuery, callback_data: RegSexCb, state: FSMContext) -> None:
-    """Принять пол и спросить возраст."""
-    try:
-        sex = Sex(callback_data.value)
-    except ValueError:
-        await callback.answer("Некорректный выбор.", show_alert=True)
-        return
-
-    await state.update_data(sex=sex.value)
-    await callback.answer()
-    msg = _callback_message(callback)
-    if msg is not None:
-        await _track_message(state, msg.message_id)
-        await msg.edit_reply_markup(reply_markup=None)
-        if await _try_resume_after_edit(msg, state):
-            return
-        await state.set_state(RegistrationStates.waiting_age)
-        sent = await msg.answer(f"Пол: {SEX_LABELS[sex]}\n\nСколько вам полных лет?")
-        await _track_message(state, sent.message_id)
-        return
     await state.set_state(RegistrationStates.waiting_age)
+    await _answer_and_track(message, state, "Каков ваш возраст?")
 
 
 @router.message(StateFilter(RegistrationStates.waiting_age), F.text)
@@ -860,7 +881,7 @@ async def process_age(message: Message, state: FSMContext) -> None:
     await _answer_and_track(
         message,
         state,
-        "Выберите образ жизни:",
+        "Насколько вы активный человек?",
         reply_markup=lifestyle_inline_keyboard(with_edit=True),
     )
 
@@ -889,7 +910,7 @@ async def process_lifestyle(
             return
         await state.set_state(RegistrationStates.waiting_goal)
         sent = await msg.answer(
-            f"Образ жизни: {LIFESTYLE_LABELS[lifestyle]}\n\nВыберите цель:",
+            "Какую цель вы бы предложили достичь именно для себя?",
             reply_markup=goal_inline_keyboard(with_edit=True),
         )
         await _track_message(state, sent.message_id)
@@ -954,7 +975,7 @@ async def process_weight(message: Message, state: FSMContext) -> None:
     await _answer_and_track(
         message,
         state,
-        "Введите рост в см (например: 175).",
+        _HEIGHT_PROMPT,
         reply_markup=greeting_edit_inline_keyboard(),
     )
 
@@ -971,7 +992,7 @@ async def process_height(message: Message, state: FSMContext) -> None:
         await _answer_and_track(
             message,
             state,
-            "Введите рост целым числом в см (например: 175).",
+            "Введите рост целым числом в сантиметрах.",
         )
         return
 
@@ -982,7 +1003,7 @@ async def process_height(message: Message, state: FSMContext) -> None:
     await _answer_and_track(
         message,
         state,
-        "Есть ли вредные привычки: алкоголь, курение (даже редко)?",
+        _HABITS_PROMPT,
         reply_markup=bad_habits_inline_keyboard(with_edit=True),
     )
 
@@ -1092,7 +1113,7 @@ async def process_edit_menu(
     if field == "name":
         await state.set_state(RegistrationStates.waiting_name)
         if msg is not None:
-            await _answer_and_track(msg, state, "Введите имя заново (например: Анна).")
+            await _answer_and_track(msg, state, "Введите имя заново.")
         return
     if field == "sex":
         await state.set_state(RegistrationStates.waiting_sex)
@@ -1112,7 +1133,7 @@ async def process_edit_menu(
             await _answer_and_track(
                 msg,
                 state,
-                "Выберите образ жизни заново:",
+                "Насколько вы активный человек?",
                 reply_markup=lifestyle_inline_keyboard(with_edit=False),
             )
         return
@@ -1122,23 +1143,19 @@ async def process_edit_menu(
             await _answer_and_track(
                 msg,
                 state,
-                "Выберите цель заново:",
+                "Какую цель вы бы предложили достичь именно для себя?",
                 reply_markup=goal_inline_keyboard(with_edit=False),
             )
         return
     if field == "weight":
         await state.set_state(RegistrationStates.waiting_weight)
         if msg is not None:
-            await _answer_and_track(
-                msg, state, "Введите вес заново в кг (например: 72.5)."
-            )
+            await _answer_and_track(msg, state, _WEIGHT_PROMPT)
         return
     if field == "height":
         await state.set_state(RegistrationStates.waiting_height)
         if msg is not None:
-            await _answer_and_track(
-                msg, state, "Введите рост заново в см (например: 175)."
-            )
+            await _answer_and_track(msg, state, _HEIGHT_PROMPT)
         return
     if field == "bad_habits":
         await state.set_state(RegistrationStates.waiting_bad_habits)
@@ -1146,7 +1163,7 @@ async def process_edit_menu(
             await _answer_and_track(
                 msg,
                 state,
-                "Есть ли вредные привычки: алкоголь, курение (даже редко)?",
+                _HABITS_PROMPT,
                 reply_markup=bad_habits_inline_keyboard(with_edit=False),
             )
         return
@@ -1166,7 +1183,7 @@ async def registration_unexpected_input(message: Message, state: FSMContext) -> 
         )
     elif current == RegistrationStates.waiting_lifestyle.state:
         await _answer_and_track(
-            message, state, "Выберите образ жизни кнопкой под предыдущим сообщением."
+            message, state, "Выберите активность кнопкой под предыдущим сообщением."
         )
     elif current == RegistrationStates.waiting_goal.state:
         await _answer_and_track(
@@ -1177,7 +1194,7 @@ async def registration_unexpected_input(message: Message, state: FSMContext) -> 
             message, state, "Ответьте кнопкой «Да» или «Нет» под предыдущим сообщением."
         )
     elif current == RegistrationStates.waiting_name.state:
-        await _answer_and_track(message, state, "Напишите имя текстом (например: Анна).")
+        await _answer_and_track(message, state, "Напишите имя текстом.")
     elif current == RegistrationStates.waiting_age.state:
         await _answer_and_track(message, state, "Введите возраст целым числом.")
     elif current == RegistrationStates.waiting_weight.state:

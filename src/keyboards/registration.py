@@ -9,7 +9,14 @@ from aiogram.types import (
 )
 from beartype import beartype
 
-from src.db.enums import GOAL_LABELS, LIFESTYLE_LABELS, SEX_LABELS, Goal, Lifestyle, Sex
+from src.db.enums import (
+    GOAL_LABELS,
+    LIFESTYLE_LABELS,
+    SEX_BUTTON_LABELS,
+    Goal,
+    Lifestyle,
+    Sex,
+)
 
 REGISTER_BUTTON_TEXT = "Зарегистрироваться"
 
@@ -68,23 +75,22 @@ def register_reply_keyboard() -> ReplyKeyboardMarkup:
 
 
 @beartype
-def sex_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
-    """Две кнопки выбора пола; опционально кнопка правки."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=SEX_LABELS[Sex.MALE],
-                callback_data=RegSexCb(value=Sex.MALE.value).pack(),
-            ),
-            InlineKeyboardButton(
-                text=SEX_LABELS[Sex.FEMALE],
-                callback_data=RegSexCb(value=Sex.FEMALE.value).pack(),
-            ),
+def sex_inline_keyboard() -> InlineKeyboardMarkup:
+    """Две кнопки выбора пола (без правки данных)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=SEX_BUTTON_LABELS[Sex.MALE],
+                    callback_data=RegSexCb(value=Sex.MALE.value).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=SEX_BUTTON_LABELS[Sex.FEMALE],
+                    callback_data=RegSexCb(value=Sex.FEMALE.value).pack(),
+                ),
+            ]
         ]
-    ]
-    if with_edit:
-        rows.append(_edit_data_button_row())
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    )
 
 
 @beartype

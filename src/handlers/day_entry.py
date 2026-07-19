@@ -92,26 +92,23 @@ _MACROS_HELP = (
 )
 
 _TARGET_REASON_HELP = (
-    "Напишите, почему хотите изменить норму основного обмена "
-    "(не меньше 5 символов).\n"
-    "Это поможет нам лучше понимать пользователей."
+    "Уже меняем значение, осталось 2 шага.\n"
+    "Пожалуйста, напишите пару слов о том, почему наш расчёт основного обмена "
+    "не подошёл вам?"
 )
 
-_TARGET_KCAL_HELP = "Введите новую целевую калорийность (целое число, ккал в сутки)."
+_TARGET_KCAL_HELP = "Введите калорийность, которой будете придерживаться."
 
-_TARGET_PROTEIN_HELP = (
-    "Введите целевое количество белка в граммах (целое число).\n"
-    "Углеводы рассчитаются автоматически после жира."
-)
+_TARGET_PROTEIN_HELP = "Введите количество 🥩БЕЛКА в гр., которое хотите потреблять"
 
 _TARGET_FAT_HELP = (
-    "Введите целевое количество жира в граммах (целое число).\n"
-    "Углеводы рассчитаются автоматически из остатка калорий."
+    "Введите количество 🥑ЖИРОВ в гр., которое хотите потреблять.\n"
+    "Количество углеводов рассчитаем автоматически."
 )
 
 _TARGET_LIMIT_MSG = (
-    "В этом месяце вы уже дважды меняли норму основного обмена.\n"
-    "Дальнейшие изменения — только по запросу в «Поддержка»."
+    "В этом месяце вы изменяли нормы слишком часто.\n"
+    "Если на это есть важная причина, напишите в поддержку, мы оперативно решим вопрос"
 )
 
 
@@ -577,6 +574,67 @@ async def _return_to_cabinet(callback: CallbackQuery, state: FSMContext) -> None
 
 
 @beartype
+def _format_new_norm_summary(
+    *,
+    kcal: int,
+    proteins_g: int,
+    fats_g: int,
+    carbs_g: int,
+    remaining_changes: int,
+) -> str:
+    """Итог после смены нормы + сколько попыток осталось в месяце."""
+    text = (
+        "Ваша новая норма:\n"
+        f"🔥 около {kcal} ккал в сутки.\n"
+        f"🥩 Белки: {proteins_g} г\n"
+        f"🥑 Жиры: {fats_g} г\n"
+        f"🍞 Углеводы: {carbs_g} г\n"
+    )
+    if remaining_changes > 0:
+        text += f"Изменить норму в этом месяце можно ещё {remaining_changes} раз."
+    else:
+        text += _TARGET_LIMIT_MSG
+    return text
+
+
+@beartype
+async def _finish_target_change_ui(
+    *,
+    bot: Bot,
+    chat_id: int,
+    telegram_id: int,
+    state: FSMContext,
+    summary_text: str,
+    extra_message_ids: list[int] | None = None,
+) -> None:
+    """Удалить шаги смены нормы, показать итог и карточку ЛК."""
+    day_message_ids = await _collect_day_message_ids(state)
+    if extra_message_ids:
+        day_message_ids.extend(extra_message_ids)
+
+    await bot.send_message(chat_id=chat_id, text=summary_text)
+
+    db_user = await _load_registered_user(telegram_id)
+    if db_user is None:
+        await _delete_message_ids(bot, chat_id, day_message_ids)
+        await state.clear()
+        await bot.send_message(chat_id, "Сначала /start и регистрация.")
+        return
+
+    await publish_cabinet_card(
+        bot,
+        chat_id,
+        state,
+        db_user,
+        _days_since_registration(db_user.created_at),
+        also_delete_message_ids=day_message_ids,
+    )
+    cabinet_ids = await preserve_cabinet_message_ids(state)
+    await state.clear()
+    await restore_cabinet_message_ids(state, cabinet_ids)
+
+
+@beartype
 async def _publish_cabinet_from_message(message: Message, state: FSMContext) -> None:
     """Показать ЛК после текстового шага (смена нормы)."""
     bot = message.bot
@@ -585,6 +643,8 @@ async def _publish_cabinet_from_message(message: Message, state: FSMContext) -> 
         await state.clear()
         return
     day_message_ids = await _collect_day_message_ids(state)
+    if message.message_id not in day_message_ids:
+        day_message_ids.append(message.message_id)
     db_user = await _load_registered_user(from_user.id)
     if db_user is None:
         await _delete_message_ids(bot, message.chat.id, day_message_ids)
@@ -666,9 +726,14 @@ async def process_action_choice(
         await _delete_prompt_message(msg)
 
     if used >= target_change_limit():
-        if msg is not None:
-            await _answer_tracked(msg, state, _TARGET_LIMIT_MSG)
-            await _publish_cabinet_from_message(msg, state)
+        if msg is not None and msg.bot is not None:
+            await _finish_target_change_ui(
+                bot=msg.bot,
+                chat_id=msg.chat.id,
+                telegram_id=callback.from_user.id,
+                state=state,
+                summary_text=_TARGET_LIMIT_MSG,
+            )
         return
 
     await state.set_state(DayEntryStates.waiting_target_reason)
@@ -779,6 +844,8 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
         return
 
     session_factory = get_session_factory()
+    saved = None
+    remaining = 0
     try:
         async with session_factory() as session:
             offset_raw = data.get(_UTC_OFFSET_KEY)
@@ -797,8 +864,15 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
                 session, db_user.id, month_start, month_end
             )
             if used >= target_change_limit():
-                await _answer_tracked(message, state, _TARGET_LIMIT_MSG)
-                await _publish_cabinet_from_message(message, state)
+                if message.bot is not None:
+                    await _finish_target_change_ui(
+                        bot=message.bot,
+                        chat_id=message.chat.id,
+                        telegram_id=telegram_user.id,
+                        state=state,
+                        summary_text=_TARGET_LIMIT_MSG,
+                        extra_message_ids=[message.message_id],
+                    )
                 return
             saved = await apply_target_change(
                 session,
@@ -809,6 +883,7 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
                 new_fats=fats,
                 new_carbs=carbs,
             )
+            remaining = max(0, target_change_limit() - (used + 1))
     except Exception:
         logger.exception(
             "Не удалось сохранить смену нормы telegram_id=%s",
@@ -826,16 +901,24 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
         await state.clear()
         return
 
-    await _answer_tracked(
-        message,
-        state,
-        "Норма обновлена:\n"
-        f"🔥 {kcal_raw} ккал\n"
-        f"🥩 Белки: {protein_raw} г\n"
-        f"🥑 Жиры: {fats} г\n"
-        f"🍞 Углеводы: {carbs} г",
+    if message.bot is None:
+        await state.clear()
+        return
+
+    await _finish_target_change_ui(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        telegram_id=telegram_user.id,
+        state=state,
+        summary_text=_format_new_norm_summary(
+            kcal=kcal_raw,
+            proteins_g=protein_raw,
+            fats_g=fats,
+            carbs_g=carbs,
+            remaining_changes=remaining,
+        ),
+        extra_message_ids=[message.message_id],
     )
-    await _publish_cabinet_from_message(message, state)
 
 
 @router.callback_query(StateFilter(DayEntryStates.waiting_metric_choice), DayMetricCb.filter())

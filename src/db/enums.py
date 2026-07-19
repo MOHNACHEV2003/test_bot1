@@ -28,24 +28,30 @@ class Goal(StrEnum):
     IMPROVE_HEALTH = "improve_health"
 
 
-# Подписи для кнопок и сообщений бота
+# Короткие подписи на кнопках выбора пола
+SEX_BUTTON_LABELS: dict[Sex, str] = {
+    Sex.MALE: "М",
+    Sex.FEMALE: "Ж",
+}
+
+# Подписи для карточек и сообщений
 SEX_LABELS: dict[Sex, str] = {
     Sex.MALE: "Мужской",
     Sex.FEMALE: "Женский",
 }
 
 LIFESTYLE_LABELS: dict[Lifestyle, str] = {
-    Lifestyle.SEDENTARY: "Сидячий — мало движения",
-    Lifestyle.LIGHT: "Лёгкая активность — прогулки",
-    Lifestyle.MODERATE: "Умеренная — тренировки 2–3 раза/нед.",
-    Lifestyle.HIGH: "Высокая — спорт почти каждый день",
+    Lifestyle.SEDENTARY: "Я мало двигаюсь",
+    Lifestyle.LIGHT: "Часто устраиваю себе лёгкие прогулки",
+    Lifestyle.MODERATE: "Занимаюсь спортом для себя, 2–3 раза в неделю",
+    Lifestyle.HIGH: "Спорт и высокие нагрузки — каждый день",
 }
 
 GOAL_LABELS: dict[Goal, str] = {
-    Goal.LOSE_WEIGHT: "Похудеть",
-    Goal.GAIN_MUSCLE: "Набрать мышечную массу",
-    Goal.MAINTAIN: "Поддерживать текущий вес",
-    Goal.IMPROVE_HEALTH: "Улучшить самочувствие и привычки",
+    Goal.LOSE_WEIGHT: "Хочу похудеть",
+    Goal.GAIN_MUSCLE: "Хочу набрать мышечную массу",
+    Goal.MAINTAIN: "Мне нравится моя форма — хочу её поддерживать",
+    Goal.IMPROVE_HEALTH: "Чувствую себя не очень — хочу улучшить настроение",
 }
 
 # Коэффициенты активности (TDEE = BMR × коэффициент).
