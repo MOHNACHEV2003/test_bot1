@@ -20,10 +20,10 @@ _DOT_INT_MACROS = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)\s*$")
 class ParsedDailyEntry(BaseModel):
     """Строка дневника после разбора формата с разделителем '/'."""
 
-    weight: float | None = Field(default=None, gt=5, lt=500)
-    proteins: int | None = Field(default=None, ge=0, le=1000)
-    fats: int | None = Field(default=None, ge=0, le=1000)
-    carbs: int | None = Field(default=None, ge=0, le=2000)
+    weight: float | None = Field(default=None, ge=40, le=140)
+    proteins: int | None = Field(default=None, ge=1, le=999)
+    fats: int | None = Field(default=None, ge=1, le=999)
+    carbs: int | None = Field(default=None, ge=1, le=999)
     entry_datetime: datetime | None = None
 
     @model_validator(mode="after")
@@ -40,9 +40,9 @@ class ParsedDailyEntry(BaseModel):
 class ParsedMacros(BaseModel):
     """Тройка БЖУ после разбора строки с гибкими разделителями."""
 
-    proteins: int = Field(ge=0, le=1000)
-    fats: int = Field(ge=0, le=1000)
-    carbs: int = Field(ge=0, le=2000)
+    proteins: int = Field(ge=1, le=999)
+    fats: int = Field(ge=1, le=999)
+    carbs: int = Field(ge=1, le=999)
 
 
 @beartype

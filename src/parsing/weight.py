@@ -14,7 +14,7 @@ _WEIGHT_PATTERN = re.compile(
 class ParsedWeight(BaseModel):
     """Валидный вес тела (кг) после разбора текста пользователя."""
 
-    weight: float = Field(gt=5, lt=500)
+    weight: float = Field(ge=40, le=140)
 
 
 @beartype

@@ -86,6 +86,16 @@ async def _ensure_users_schema_columns(connection: AsyncConnection) -> None:
     if "target_carbs" not in columns:
         await connection.execute(text("ALTER TABLE users ADD COLUMN target_carbs INTEGER"))
         logger.info("Добавлена колонка users.target_carbs")
+    if "header_profile_message_id" not in columns:
+        await connection.execute(
+            text("ALTER TABLE users ADD COLUMN header_profile_message_id INTEGER")
+        )
+        logger.info("Добавлена колонка users.header_profile_message_id")
+    if "header_targets_message_id" not in columns:
+        await connection.execute(
+            text("ALTER TABLE users ADD COLUMN header_targets_message_id INTEGER")
+        )
+        logger.info("Добавлена колонка users.header_targets_message_id")
 
     await _ensure_weight_kg_nullable(connection)
 

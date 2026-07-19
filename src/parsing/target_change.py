@@ -29,7 +29,7 @@ class ParsedTargetKcal(BaseModel):
 class ParsedMacroGrams(BaseModel):
     """Граммы белка или жира."""
 
-    grams: int = Field(ge=1, le=500)
+    grams: int = Field(ge=1, le=999)
 
 
 @beartype
@@ -61,8 +61,11 @@ def parse_macro_grams(raw: str) -> int | None:
 
 @beartype
 def calc_carbs_from_kcal_pf(*, kcal: int, proteins_g: int, fats_g: int) -> int | None:
-    """Углеводы из остатка ккал; None, если белок+жир уже превышают ккал."""
+    """Углеводы из остатка ккал; None, если белок+жир уже превышают ккал или carbs вне 1–999."""
     used = proteins_g * 4 + fats_g * 9
     if used > kcal:
         return None
-    return max(0, int(round((kcal - used) / 4.0)))
+    carbs = int(round((kcal - used) / 4.0))
+    if carbs < 1 or carbs > 999:
+        return None
+    return carbs

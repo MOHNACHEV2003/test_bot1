@@ -24,6 +24,7 @@ from src.db.repository import (
     get_registration_progress,
     get_user_by_telegram_id,
     is_registration_complete,
+    save_header_message_ids,
 )
 from src.db.session import get_session_factory
 from src.keyboards.main_menu import main_menu_keyboard
@@ -43,11 +44,20 @@ from src.keyboards.registration import (
     sex_inline_keyboard,
 )
 from src.nutrition.calorie_target import calc_nutrition_targets
+from src.nutrition.header_text import build_target_kcal_message
 from src.parsing.registration import parse_age, parse_height, parse_name, parse_weight
 from src.timezones import (
     MOSCOW_UTC_OFFSET_MINUTES,
     format_date_ru,
     timezone_from_offset,
+)
+from src.ui.context_messages import (
+    HEADER_PROFILE_MSG_ID_KEY,
+    HEADER_TARGETS_MSG_ID_KEY,
+    clear_state_keep_ui,
+    restore_ui_message_ids,
+    set_header_message_ids,
+    sync_header_ids_from_user,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,14 +81,6 @@ _HEIGHT_PROMPT = "Введите ваш рост в сантиметрах"
 _HABITS_PROMPT = (
     "У вас есть вредные привычки? "
     "(Речь о курении и алкоголе, частых срывах питания, проблемах со сном)"
-)
-_HABITS_NONE_NOTE = (
-    "Отсутствие вредных привычек — это прекрасно! "
-    "А для нас это означает, что рекомендации будут более точными"
-)
-_HABITS_YES_NOTE = (
-    "Вредные привычки могут некоторым образом искажать результаты и рекомендации, "
-    "в разделе «О боте» мы затронули эту тему и дали пояснения"
 )
 
 
@@ -221,30 +223,6 @@ def _format_registration_date(created_at: object, utc_offset_minutes: int | None
 
 
 @beartype
-def _build_target_kcal_message(
-    *,
-    target_kcal: int,
-    proteins_g: int,
-    fats_g: int,
-    carbs_g: int,
-    has_bad_habits: bool,
-) -> str:
-    """Рекомендация по ккал/БЖУ с учётом ответа про привычки."""
-    habits_note = _HABITS_YES_NOTE if has_bad_habits else _HABITS_NONE_NOTE
-    return (
-        "С учётом ваших данных и пожеланий, средний объём потребления в сутки "
-        "должен быть примерно таким:\n"
-        f"🔥 около {target_kcal} ккал в сутки.\n"
-        f"🥩 Белки: {proteins_g} г\n"
-        f"🥑 Жиры: {fats_g} г\n"
-        f"🍞 Углеводы: {carbs_g} г\n"
-        f"{habits_note}\n"
-        "Если у вас остались вопросы к тому, как мы получаем значения, "
-        "в нижнем меню есть кнопка «О боте» — там мы ответили на большинство вопросов"
-    )
-
-
-@beartype
 async def _delete_message_id_list(bot: Bot, chat_id: int, message_ids: list[int]) -> None:
     """Удалить список сообщений пакетами (best effort)."""
     if not message_ids:
@@ -352,12 +330,7 @@ async def _load_fsm_from_partial_user(state: FSMContext, telegram_id: int) -> bo
 async def _ask_weight(message: Message, state: FSMContext) -> None:
     """Перейти к вопросу о весе (фаза 2)."""
     await state.set_state(RegistrationStates.waiting_weight)
-    await _answer_and_track(
-        message,
-        state,
-        _WEIGHT_PROMPT,
-        reply_markup=greeting_edit_inline_keyboard(),
-    )
+    await _answer_and_track(message, state, _WEIGHT_PROMPT)
 
 
 @beartype
@@ -406,7 +379,6 @@ async def _resume_after_edit(message: Message, state: FSMContext, return_state: 
             message,
             state,
             "Продолжите регистрацию — каков ваш вес?",
-            reply_markup=greeting_edit_inline_keyboard(),
         )
         return
     if return_state == RegistrationStates.waiting_height.state:
@@ -552,7 +524,6 @@ async def _finish_phase1(
     weight_prompt = await message.bot.send_message(
         chat_id=message.chat.id,
         text=_WEIGHT_PROMPT,
-        reply_markup=greeting_edit_inline_keyboard(),
     )
     await _track_message(state, weight_prompt.message_id)
     logger.info("Фаза 1 завершена telegram_id=%s", telegram_id)
@@ -668,10 +639,10 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
         height_cm=height_cm,
         is_admin=saved.adm,
     )
-    await message.bot.send_message(chat_id=message.chat.id, text=full_summary)
-    await message.bot.send_message(
+    profile_msg = await message.bot.send_message(chat_id=message.chat.id, text=full_summary)
+    targets_msg = await message.bot.send_message(
         chat_id=message.chat.id,
-        text=_build_target_kcal_message(
+        text=build_target_kcal_message(
             target_kcal=targets.target_kcal,
             proteins_g=targets.proteins_g,
             fats_g=targets.fats_g,
@@ -680,7 +651,25 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
         ),
         reply_markup=main_menu_keyboard(),
     )
-    await state.clear()
+    try:
+        async with session_factory() as session:
+            await save_header_message_ids(
+                session,
+                telegram_id,
+                profile_message_id=profile_msg.message_id,
+                targets_message_id=targets_msg.message_id,
+            )
+    except Exception:
+        logger.exception(
+            "Не удалось сохранить id шапки telegram_id=%s",
+            telegram_id,
+        )
+    await set_header_message_ids(
+        state,
+        profile_message_id=profile_msg.message_id,
+        targets_message_id=targets_msg.message_id,
+    )
+    await clear_state_keep_ui(state, keep_day_entry=False)
     logger.info(
         "Регистрация полностью завершена: user_id=%s telegram_id=%s target_kcal=%s "
         "P=%s F=%s C=%s",
@@ -697,7 +686,15 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
 @beartype
 async def cmd_start(message: Message, state: FSMContext) -> None:
     """Приветствие, продолжение фазы 2 или кнопка регистрации."""
+    snapshot = await state.get_data()
     await state.clear()
+    await restore_ui_message_ids(
+        state,
+        {
+            HEADER_PROFILE_MSG_ID_KEY: snapshot.get(HEADER_PROFILE_MSG_ID_KEY),
+            HEADER_TARGETS_MSG_ID_KEY: snapshot.get(HEADER_TARGETS_MSG_ID_KEY),
+        },
+    )
     user = message.from_user
     if user is None:
         await message.answer("Не удалось определить пользователя.")
@@ -712,6 +709,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         complete = await is_registration_complete(session, user.id)
 
     if complete and existing is not None:
+        await sync_header_ids_from_user(state, existing)
         welcome = f"С возвращением, {existing.name}! Вы уже зарегистрированы.\n\n"
         welcome += (
             "Чтобы выбрать день для записи питания и тренировок — "
@@ -964,7 +962,7 @@ async def process_weight(message: Message, state: FSMContext) -> None:
         await _answer_and_track(
             message,
             state,
-            "Введите вес числом в кг (например: 70 или 70.5).",
+            "Введите вес от 40 до 140 кг (например: 70 или 70.5).",
         )
         return
 
@@ -992,7 +990,7 @@ async def process_height(message: Message, state: FSMContext) -> None:
         await _answer_and_track(
             message,
             state,
-            "Введите рост целым числом в сантиметрах.",
+            "Введите рост от 140 до 220 см целым числом.",
         )
         return
 
@@ -1198,9 +1196,17 @@ async def registration_unexpected_input(message: Message, state: FSMContext) -> 
     elif current == RegistrationStates.waiting_age.state:
         await _answer_and_track(message, state, "Введите возраст целым числом.")
     elif current == RegistrationStates.waiting_weight.state:
-        await _answer_and_track(message, state, "Введите вес числом, например: 72.5")
+        await _answer_and_track(
+            message,
+            state,
+            "Введите вес от 40 до 140 кг, например: 72.5",
+        )
     elif current == RegistrationStates.waiting_height.state:
-        await _answer_and_track(message, state, "Введите рост числом в см, например: 175")
+        await _answer_and_track(
+            message,
+            state,
+            "Введите рост от 140 до 220 см, например: 175",
+        )
     else:
         await _answer_and_track(
             message,

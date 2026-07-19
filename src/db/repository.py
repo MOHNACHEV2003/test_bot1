@@ -185,6 +185,33 @@ async def complete_user_phase2(
 
 
 @beartype
+async def save_header_message_ids(
+    session: AsyncSession,
+    telegram_id: int,
+    *,
+    profile_message_id: int,
+    targets_message_id: int,
+) -> User | None:
+    """Сохранить id двух верхних сообщений-шапки после регистрации."""
+    user = await get_user_by_telegram_id(session, telegram_id)
+    if user is None:
+        return None
+    user.header_profile_message_id = profile_message_id
+    user.header_targets_message_id = targets_message_id
+    try:
+        await session.commit()
+        await session.refresh(user)
+    except Exception:
+        await session.rollback()
+        logger.exception(
+            "Ошибка сохранения id шапки telegram_id=%s",
+            telegram_id,
+        )
+        raise
+    return user
+
+
+@beartype
 async def count_target_changes_in_month(
     session: AsyncSession,
     user_id: int,
@@ -309,12 +336,23 @@ async def list_daily_entries_for_day(
     day_end: datetime,
 ) -> list[DailyEntry]:
     """Все записи пользователя за локальный день (по возрастанию id)."""
+    return await list_daily_entries_between(session, user_id, day_start, day_end)
+
+
+@beartype
+async def list_daily_entries_between(
+    session: AsyncSession,
+    user_id: int,
+    range_start: datetime,
+    range_end: datetime,
+) -> list[DailyEntry]:
+    """Все записи пользователя в полуинтервале [range_start, range_end)."""
     result = await session.execute(
         select(DailyEntry)
         .where(
             DailyEntry.user_id == user_id,
-            DailyEntry.datetime_ >= day_start,
-            DailyEntry.datetime_ < day_end,
+            DailyEntry.datetime_ >= range_start,
+            DailyEntry.datetime_ < range_end,
         )
         .order_by(DailyEntry.id.asc())
     )

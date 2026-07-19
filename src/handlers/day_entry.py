@@ -22,11 +22,8 @@ from src.db.repository import (
     update_user_utc_offset,
 )
 from src.db.session import get_session_factory
-from src.keyboards.cabinet import (
-    preserve_cabinet_message_ids,
-    publish_cabinet_card,
-    restore_cabinet_message_ids,
-)
+from src.keyboards.cabinet import publish_cabinet_card
+from src.nutrition.header_text import build_target_kcal_message
 from src.keyboards.day_entry import (
     DayActionCb,
     DayDateMenuCb,
@@ -65,6 +62,19 @@ from src.timezones import (
     local_yesterday,
     timezone_from_offset,
 )
+from src.ui.context_messages import (
+    clear_context_messages,
+    clear_state_keep_ui,
+    delete_message_ids,
+    edit_header_targets_message,
+    get_day_entry_message_ids,
+    get_norm_message_id,
+    get_protected_message_ids,
+    set_day_entry_message_ids,
+    set_norm_message_id,
+    sync_header_ids_from_user,
+    track_day_entry_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +84,6 @@ _ENTRY_DATE_KEY = "entry_date"
 _UTC_OFFSET_KEY = "utc_offset_minutes"
 _CUSTOM_YEAR_KEY = "custom_year"
 _CUSTOM_MONTH_KEY = "custom_month"
-_DAY_MSG_IDS_KEY = "day_entry_message_ids"
 _TARGET_REASON_KEY = "target_change_reason"
 _TARGET_KCAL_KEY = "target_change_kcal"
 _TARGET_PROTEIN_KEY = "target_change_protein"
@@ -84,11 +93,23 @@ _WEIGHT_HELP = (
     "Примеры: 70.2   70,2   вес 82"
 )
 
+_WEIGHT_ERROR = (
+    "Не понял вес. Введите значение от 40 до 140 кг "
+    "(число, можно с запятой или точкой).\n"
+    "Примеры: 70.2   70,2   вес 82"
+)
+
 _MACROS_HELP = (
     "Введите белки, жиры и углеводы — три целых числа (граммы).\n"
     "Разделители: пробел, запятая, точка или точка с запятой.\n"
     "Примеры: 119 99 186   119,99,186   119.99.186   119;99;186\n"
     "Ккал считаются сами: белки×4 + углеводы×4 + жиры×9."
+)
+
+_MACROS_ERROR = (
+    "Не понял формат БЖУ. Введите три целых числа от 1 до 999 (граммы).\n"
+    "Разделители: пробел, запятая, точка или точка с запятой.\n"
+    "Примеры: 119 99 186   119,99,186   119.99.186   119;99;186"
 )
 
 _TARGET_REASON_HELP = (
@@ -141,52 +162,25 @@ def _callback_message(callback: CallbackQuery) -> Message | None:
 @beartype
 async def _track_day_message(state: FSMContext, message_id: int) -> None:
     """Запомнить id сообщения, чтобы удалить при выходе в ЛК."""
-    data = await state.get_data()
-    raw = data.get(_DAY_MSG_IDS_KEY, [])
-    tracked: list[int] = (
-        [item for item in raw if isinstance(item, int)] if isinstance(raw, list) else []
-    )
-    if message_id not in tracked:
-        tracked.append(message_id)
-    await state.update_data({_DAY_MSG_IDS_KEY: tracked})
+    await track_day_entry_message(state, message_id)
 
 
 @beartype
 async def _collect_day_message_ids(state: FSMContext) -> list[int]:
     """Собрать накопленные id вспомогательных сообщений записи."""
-    data = await state.get_data()
-    raw = data.get(_DAY_MSG_IDS_KEY, [])
-    if not isinstance(raw, list):
-        return []
-    return [item for item in raw if isinstance(item, int)]
+    return await get_day_entry_message_ids(state)
 
 
 @beartype
-async def _delete_message_ids(bot: Bot, chat_id: int, message_ids: list[int]) -> None:
-    """Удалить список сообщений пакетами (best effort)."""
-    if not message_ids:
-        return
-    unique_ids = sorted(set(message_ids))
-    chunk_size = 100
-    for offset in range(0, len(unique_ids), chunk_size):
-        chunk = unique_ids[offset : offset + chunk_size]
-        try:
-            await bot.delete_messages(chat_id=chat_id, message_ids=chunk)
-        except Exception:
-            logger.debug(
-                "Пакетное удаление day_entry не удалось chat_id=%s (%s шт.)",
-                chat_id,
-                len(chunk),
-            )
-            for message_id in chunk:
-                try:
-                    await bot.delete_message(chat_id=chat_id, message_id=message_id)
-                except Exception:
-                    logger.debug(
-                        "Не удалось удалить message_id=%s chat_id=%s",
-                        message_id,
-                        chat_id,
-                    )
+async def _delete_message_ids(
+    bot: Bot,
+    chat_id: int,
+    message_ids: list[int],
+    state: FSMContext,
+) -> None:
+    """Удалить список сообщений пакетами (best effort), шапку не трогаем."""
+    protected = await get_protected_message_ids(state)
+    await delete_message_ids(bot, chat_id, message_ids, exclude=protected)
 
 
 @beartype
@@ -356,9 +350,10 @@ async def begin_day_setup(
     db_user: User,
 ) -> None:
     """Открыть конструктор даты (при отсутствии TZ в профиле — сначала пояс)."""
-    cabinet_ids = await preserve_cabinet_message_ids(state)
-    await state.clear()
-    await restore_cabinet_message_ids(state, cabinet_ids)
+    old_day_ids = await get_day_entry_message_ids(state)
+    await clear_context_messages(bot, chat_id, state, also_delete=old_day_ids)
+    await set_day_entry_message_ids(state, [])
+    await clear_state_keep_ui(state, keep_day_entry=False)
 
     if db_user.utc_offset_minutes is None:
         await state.set_state(DayEntryStates.waiting_timezone)
@@ -549,13 +544,13 @@ async def _return_to_cabinet(callback: CallbackQuery, state: FSMContext) -> None
     await callback.answer()
 
     if bot is None or chat_id is None:
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     db_user = await _load_registered_user(callback.from_user.id)
     if db_user is None:
-        await _delete_message_ids(bot, chat_id, day_message_ids)
-        await state.clear()
+        await _delete_message_ids(bot, chat_id, day_message_ids, state)
+        await clear_state_keep_ui(state)
         await bot.send_message(chat_id, "Сначала /start и регистрация.")
         return
 
@@ -567,10 +562,8 @@ async def _return_to_cabinet(callback: CallbackQuery, state: FSMContext) -> None
         _days_since_registration(db_user.created_at),
         also_delete_message_ids=day_message_ids,
     )
-    # Оставляем в FSM только id новой карточки ЛК.
-    cabinet_ids = await preserve_cabinet_message_ids(state)
-    await state.clear()
-    await restore_cabinet_message_ids(state, cabinet_ids)
+    await set_day_entry_message_ids(state, [])
+    await clear_state_keep_ui(state, keep_day_entry=False)
 
 
 @beartype
@@ -606,20 +599,51 @@ async def _finish_target_change_ui(
     state: FSMContext,
     summary_text: str,
     extra_message_ids: list[int] | None = None,
+    new_kcal: int | None = None,
+    new_proteins: int | None = None,
+    new_fats: int | None = None,
+    new_carbs: int | None = None,
 ) -> None:
-    """Удалить шаги смены нормы, показать итог и карточку ЛК."""
+    """Удалить шаги смены нормы, показать итог и карточку ЛК; обновить шапку."""
     day_message_ids = await _collect_day_message_ids(state)
     if extra_message_ids:
         day_message_ids.extend(extra_message_ids)
 
-    await bot.send_message(chat_id=chat_id, text=summary_text)
+    old_norm_id = await get_norm_message_id(state)
+    summary = await bot.send_message(chat_id=chat_id, text=summary_text)
+    await set_norm_message_id(state, summary.message_id)
+    if old_norm_id is not None and old_norm_id != summary.message_id:
+        await _delete_message_ids(bot, chat_id, [old_norm_id], state)
 
     db_user = await _load_registered_user(telegram_id)
     if db_user is None:
-        await _delete_message_ids(bot, chat_id, day_message_ids)
-        await state.clear()
+        await _delete_message_ids(bot, chat_id, day_message_ids, state)
+        await set_day_entry_message_ids(state, [])
+        await clear_state_keep_ui(state, keep_day_entry=False)
         await bot.send_message(chat_id, "Сначала /start и регистрация.")
         return
+
+    await sync_header_ids_from_user(state, db_user)
+    if (
+        new_kcal is not None
+        and new_proteins is not None
+        and new_fats is not None
+        and new_carbs is not None
+    ):
+        has_habits = bool(db_user.has_bad_habits) if db_user.has_bad_habits is not None else False
+        await edit_header_targets_message(
+            bot,
+            chat_id,
+            state,
+            db_user,
+            build_target_kcal_message(
+                target_kcal=new_kcal,
+                proteins_g=new_proteins,
+                fats_g=new_fats,
+                carbs_g=new_carbs,
+                has_bad_habits=has_habits,
+            ),
+        )
 
     await publish_cabinet_card(
         bot,
@@ -629,9 +653,8 @@ async def _finish_target_change_ui(
         _days_since_registration(db_user.created_at),
         also_delete_message_ids=day_message_ids,
     )
-    cabinet_ids = await preserve_cabinet_message_ids(state)
-    await state.clear()
-    await restore_cabinet_message_ids(state, cabinet_ids)
+    await set_day_entry_message_ids(state, [])
+    await clear_state_keep_ui(state, keep_day_entry=False)
 
 
 @beartype
@@ -640,15 +663,15 @@ async def _publish_cabinet_from_message(message: Message, state: FSMContext) -> 
     bot = message.bot
     from_user = message.from_user
     if bot is None or from_user is None:
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
     day_message_ids = await _collect_day_message_ids(state)
     if message.message_id not in day_message_ids:
         day_message_ids.append(message.message_id)
     db_user = await _load_registered_user(from_user.id)
     if db_user is None:
-        await _delete_message_ids(bot, message.chat.id, day_message_ids)
-        await state.clear()
+        await _delete_message_ids(bot, message.chat.id, day_message_ids, state)
+        await clear_state_keep_ui(state)
         await bot.send_message(message.chat.id, "Сначала /start и регистрация.")
         return
     await publish_cabinet_card(
@@ -659,9 +682,8 @@ async def _publish_cabinet_from_message(message: Message, state: FSMContext) -> 
         _days_since_registration(db_user.created_at),
         also_delete_message_ids=day_message_ids,
     )
-    cabinet_ids = await preserve_cabinet_message_ids(state)
-    await state.clear()
-    await restore_cabinet_message_ids(state, cabinet_ids)
+    await set_day_entry_message_ids(state, [])
+    await clear_state_keep_ui(state, keep_day_entry=False)
 
 
 @router.callback_query(StateFilter(DayEntryStates.waiting_action_choice), DayActionCb.filter())
@@ -706,7 +728,7 @@ async def process_action_choice(
             db_user = await get_user_by_telegram_id(session, callback.from_user.id)
             if db_user is None:
                 await callback.answer("Сначала /start и регистрация.", show_alert=True)
-                await state.clear()
+                await clear_state_keep_ui(state)
                 return
             month_start, month_end = local_month_bounds(offset)
             used = await count_target_changes_in_month(
@@ -789,7 +811,7 @@ async def process_target_protein(message: Message, state: FSMContext) -> None:
         return
     proteins = parse_macro_grams(message.text)
     if proteins is None:
-        await _answer_tracked(message, state, "Введите белок целым числом в граммах.")
+        await _answer_tracked(message, state, "Введите белок целым числом от 1 до 999 г.")
         return
     await state.update_data({_TARGET_PROTEIN_KEY: proteins})
     await state.set_state(DayEntryStates.waiting_target_fat)
@@ -806,7 +828,7 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
         return
     fats = parse_macro_grams(message.text)
     if fats is None:
-        await _answer_tracked(message, state, "Введите жир целым числом в граммах.")
+        await _answer_tracked(message, state, "Введите жир целым числом от 1 до 999 г.")
         return
 
     data = await state.get_data()
@@ -825,7 +847,7 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
             state,
             "Сессия сбилась. Нажмите «Сделать запись» в ЛК ещё раз.",
         )
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     carbs = calc_carbs_from_kcal_pf(kcal=kcal_raw, proteins_g=protein_raw, fats_g=fats)
@@ -833,8 +855,8 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
         await _answer_tracked(
             message,
             state,
-            "Белок и жир уже дают больше калорий, чем целевая калорийность.\n"
-            "Уменьшите жир или начните заново с «Сделать запись».",
+            "Не удалось посчитать углеводы (1–999 г) из ваших ккал, белка и жира.\n"
+            "Уменьшите белок/жир или увеличьте калорийность и попробуйте снова.",
         )
         return
 
@@ -857,7 +879,7 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
             db_user = await get_user_by_telegram_id(session, telegram_user.id)
             if db_user is None:
                 await _answer_tracked(message, state, "Сначала /start и регистрация.")
-                await state.clear()
+                await clear_state_keep_ui(state)
                 return
             month_start, month_end = local_month_bounds(offset)
             used = await count_target_changes_in_month(
@@ -898,11 +920,11 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
 
     if saved is None:
         await _answer_tracked(message, state, "Сначала /start и регистрация.")
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     if message.bot is None:
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     await _finish_target_change_ui(
@@ -918,6 +940,10 @@ async def process_target_fat(message: Message, state: FSMContext) -> None:
             remaining_changes=remaining,
         ),
         extra_message_ids=[message.message_id],
+        new_kcal=kcal_raw,
+        new_proteins=protein_raw,
+        new_fats=fats,
+        new_carbs=carbs,
     )
 
 
@@ -963,19 +989,19 @@ async def process_weight_only(message: Message, state: FSMContext) -> None:
     await _track_day_message(state, message.message_id)
 
     if message.text is None:
-        await _answer_tracked(message, state, _WEIGHT_HELP)
+        await _answer_tracked(message, state, _WEIGHT_ERROR)
         return
     if message.text.startswith("/"):
         await _answer_tracked(
             message,
             state,
-            "Сейчас жду вес. Чтобы сменить дату — /add_date или ЛК.\n\n" + _WEIGHT_HELP,
+            "Сейчас жду вес. Чтобы сменить дату — /add_date или ЛК.\n\n" + _WEIGHT_ERROR,
         )
         return
 
     weight = parse_weight_kg(message.text)
     if weight is None:
-        await _answer_tracked(message, state, "Не понял вес.\n\n" + _WEIGHT_HELP)
+        await _answer_tracked(message, state, _WEIGHT_ERROR)
         return
 
     session_data = await _read_entry_session(state)
@@ -985,7 +1011,7 @@ async def process_weight_only(message: Message, state: FSMContext) -> None:
             state,
             "Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.",
         )
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     chosen, offset_minutes = session_data
@@ -1002,7 +1028,7 @@ async def process_weight_only(message: Message, state: FSMContext) -> None:
             db_user = await get_user_by_telegram_id(session, telegram_user.id)
             if db_user is None:
                 await _answer_tracked(message, state, "Сначала /start и регистрация.")
-                await state.clear()
+                await clear_state_keep_ui(state)
                 return
             entry = await upsert_daily_entry(
                 session=session,
@@ -1048,19 +1074,19 @@ async def process_macros_only(message: Message, state: FSMContext) -> None:
     await _track_day_message(state, message.message_id)
 
     if message.text is None:
-        await _answer_tracked(message, state, _MACROS_HELP)
+        await _answer_tracked(message, state, _MACROS_ERROR)
         return
     if message.text.startswith("/"):
         await _answer_tracked(
             message,
             state,
-            "Сейчас жду БЖУ. Чтобы сменить дату — /add_date или ЛК.\n\n" + _MACROS_HELP,
+            "Сейчас жду БЖУ. Чтобы сменить дату — /add_date или ЛК.\n\n" + _MACROS_ERROR,
         )
         return
 
     parsed = parse_macros_line(message.text)
     if parsed is None:
-        await _answer_tracked(message, state, "Не понял формат БЖУ.\n\n" + _MACROS_HELP)
+        await _answer_tracked(message, state, _MACROS_ERROR)
         return
 
     session_data = await _read_entry_session(state)
@@ -1070,7 +1096,7 @@ async def process_macros_only(message: Message, state: FSMContext) -> None:
             state,
             "Сессия сбилась. Нажмите «Сделать запись» в ЛК или /add_date.",
         )
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     chosen, offset_minutes = session_data
@@ -1088,7 +1114,7 @@ async def process_macros_only(message: Message, state: FSMContext) -> None:
             db_user = await get_user_by_telegram_id(session, telegram_user.id)
             if db_user is None:
                 await _answer_tracked(message, state, "Сначала /start и регистрация.")
-                await state.clear()
+                await clear_state_keep_ui(state)
                 return
             entry = await upsert_daily_entry(
                 session=session,
@@ -1169,7 +1195,7 @@ async def process_timezone(
 
     if updated is None:
         await callback.answer("Сначала /start и регистрация.", show_alert=True)
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     await state.update_data({_UTC_OFFSET_KEY: offset})
@@ -1210,7 +1236,7 @@ async def process_date_menu(
                 "Сначала выберите часовой пояс (/add_date или /reset).",
                 show_alert=True,
             )
-            await state.clear()
+            await clear_state_keep_ui(state)
             return
         raw_offset = db_user.utc_offset_minutes
         await state.update_data({_UTC_OFFSET_KEY: raw_offset})
@@ -1266,7 +1292,7 @@ async def process_custom_year(
     raw_offset = data.get(_UTC_OFFSET_KEY)
     if not isinstance(raw_offset, int) or isinstance(raw_offset, bool):
         await callback.answer("Сессия сбилась. Нажмите /add_date.", show_alert=True)
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     allowed_years = _custom_years(raw_offset)
@@ -1305,7 +1331,7 @@ async def process_custom_month(
     raw_year = data.get(_CUSTOM_YEAR_KEY)
     if not isinstance(raw_year, int) or isinstance(raw_year, bool):
         await callback.answer("Сначала выберите год. Нажмите /add_date.", show_alert=True)
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     await state.update_data({_CUSTOM_MONTH_KEY: callback_data.month})
@@ -1344,7 +1370,7 @@ async def process_custom_day(
         or isinstance(raw_month, bool)
     ):
         await callback.answer("Сессия сбилась. Нажмите /add_date.", show_alert=True)
-        await state.clear()
+        await clear_state_keep_ui(state)
         return
 
     try:
@@ -1390,21 +1416,21 @@ async def day_entry_unexpected_message(message: Message, state: FSMContext) -> N
         await message.answer("Выберите кнопкой: Вес, Б Ж У или «В личный кабинет» (если есть).")
         return
     if current == DayEntryStates.waiting_weight.state:
-        await message.answer(_WEIGHT_HELP)
+        await message.answer(_WEIGHT_ERROR)
         return
     if current == DayEntryStates.waiting_macros.state:
-        await message.answer(_MACROS_HELP)
+        await message.answer(_MACROS_ERROR)
         return
     if current == DayEntryStates.waiting_target_reason.state:
         await message.answer(_TARGET_REASON_HELP)
         return
     if current == DayEntryStates.waiting_target_kcal.state:
-        await message.answer(_TARGET_KCAL_HELP)
+        await message.answer("Введите калорийность целым числом.")
         return
     if current == DayEntryStates.waiting_target_protein.state:
-        await message.answer(_TARGET_PROTEIN_HELP)
+        await message.answer("Введите белок целым числом от 1 до 999 г.")
         return
     if current == DayEntryStates.waiting_target_fat.state:
-        await message.answer(_TARGET_FAT_HELP)
+        await message.answer("Введите жир целым числом от 1 до 999 г.")
         return
     await message.answer("Нажмите «Сделать запись» в ЛК или /add_date.")

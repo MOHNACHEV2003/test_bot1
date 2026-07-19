@@ -34,13 +34,13 @@ class ParsedAge(BaseModel):
 class ParsedWeight(BaseModel):
     """Вес в кг после валидации (регистрация)."""
 
-    weight_kg: float = Field(ge=45, le=120)
+    weight_kg: float = Field(ge=40, le=140)
 
 
 class ParsedHeight(BaseModel):
     """Рост в см после валидации."""
 
-    height_cm: int = Field(ge=150, le=210)
+    height_cm: int = Field(ge=140, le=220)
 
 
 @beartype
