@@ -27,6 +27,10 @@ class User(Base):
     has_bad_habits: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Целевые ккал (Миффлин–Сан Жеор × активность ± цель).
     target_kcal: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Целевые БЖУ (г); задаются при регистрации или ручной смене нормы.
+    target_proteins: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_fats: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_carbs: Mapped[int | None] = mapped_column(Integer, nullable=True)
     lifestyle: Mapped[str] = mapped_column(String(32), nullable=False)
     goal: Mapped[str] = mapped_column(String(32), nullable=False)
     # Смещение от UTC в минутах (например 180 = UTC+3). None — ещё не выбирал.
@@ -52,6 +56,10 @@ class User(Base):
         cascade="all, delete-orphan",
         uselist=False,
     )
+    target_change_logs: Mapped[list[TargetChangeLog]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
 
 class RegistrationProgress(Base):
@@ -70,6 +78,35 @@ class RegistrationProgress(Base):
     finish_2nd: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     user: Mapped[User] = relationship(back_populates="registration_progress")
+
+
+class TargetChangeLog(Base):
+    """История ручных смен целевых ккал/БЖУ (лимит 2 раза в месяц)."""
+
+    __tablename__ = "target_change_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    old_kcal: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    new_kcal: Mapped[int] = mapped_column(Integer, nullable=False)
+    old_proteins: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    new_proteins: Mapped[int] = mapped_column(Integer, nullable=False)
+    old_fats: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    new_fats: Mapped[int] = mapped_column(Integer, nullable=False)
+    old_carbs: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    new_carbs: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    user: Mapped[User] = relationship(back_populates="target_change_logs")
 
 
 class DailyEntry(Base):

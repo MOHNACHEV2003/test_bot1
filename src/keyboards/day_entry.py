@@ -45,6 +45,12 @@ class DayMetricCb(CallbackData, prefix="day_metric"):
     action: str
 
 
+class DayActionCb(CallbackData, prefix="day_action"):
+    """Выбор после ЛК: create_entry | change_target."""
+
+    action: str
+
+
 _MONTH_LABELS_RU: tuple[str, ...] = (
     "Янв",
     "Фев",
@@ -79,6 +85,27 @@ def timezone_inline_keyboard() -> InlineKeyboardMarkup:
     if row:
         rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@beartype
+def entry_action_inline_keyboard() -> InlineKeyboardMarkup:
+    """Создать запись или изменить норму основного обмена."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📝 Создать запись",
+                    callback_data=DayActionCb(action="create_entry").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔥 Изменить значение основного обмена",
+                    callback_data=DayActionCb(action="change_target").pack(),
+                )
+            ],
+        ]
+    )
 
 
 @beartype

@@ -44,7 +44,11 @@ from src.keyboards.registration import (
 )
 from src.nutrition.calorie_target import calc_nutrition_targets
 from src.parsing.registration import parse_age, parse_height, parse_name, parse_weight
-from src.timezones import MOSCOW_UTC_OFFSET_MINUTES
+from src.timezones import (
+    MOSCOW_UTC_OFFSET_MINUTES,
+    format_date_ru,
+    timezone_from_offset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,12 +140,6 @@ def _editable_fields_from_data(data: dict[str, object]) -> list[str]:
 
 
 @beartype
-def _habits_label(has_bad_habits: bool) -> str:
-    """Подпись для флага вредных привычек."""
-    return "да" if has_bad_habits else "нет"
-
-
-@beartype
 def _build_phase1_summary(
     *,
     name: str,
@@ -168,32 +166,43 @@ def _build_phase1_summary(
 @beartype
 def _build_full_summary(
     *,
+    registered_on: str,
     name: str,
-    age: int,
-    sex: Sex,
     lifestyle: Lifestyle,
     goal: Goal,
     weight_kg: float,
     height_cm: int,
-    has_bad_habits: bool,
     is_admin: bool,
 ) -> str:
-    """Финальная карточка со всеми данными и смайликами."""
+    """Финальная карточка профиля после полной регистрации."""
     summary = (
-        "Регистрация завершена!\n\n"
+        f"Дата регистрации: {registered_on}\n\n"
         f"👤 Имя: {name}\n"
-        f"🚻 Пол: {SEX_LABELS[sex]}\n"
-        f"🎂 Возраст: {age}\n"
         f"🚶 Образ жизни: {LIFESTYLE_LABELS[lifestyle]}\n"
         f"🎯 Цель: {GOAL_LABELS[goal]}\n"
         f"⚖️ Вес: {weight_kg} кг\n"
-        f"📏 Рост: {height_cm} см\n"
-        f"🍷 Вредные привычки: {_habits_label(has_bad_habits)}"
+        f"📏 Рост: {height_cm} см"
     )
     if is_admin:
         summary += "\n🛡 Роль: администратор"
     return summary
 
+
+@beartype
+def _format_registration_date(created_at: object, utc_offset_minutes: int | None) -> str:
+    """Дата регистрации в поясе пользователя (ДД.ММ.ГГГГ)."""
+    from datetime import datetime, timezone
+
+    offset = (
+        utc_offset_minutes
+        if isinstance(utc_offset_minutes, int) and not isinstance(utc_offset_minutes, bool)
+        else MOSCOW_UTC_OFFSET_MINUTES
+    )
+    if not isinstance(created_at, datetime):
+        return format_date_ru(datetime.now(tz=timezone_from_offset(offset)).date())
+    aware = created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc)
+    local_day = aware.astimezone(timezone_from_offset(offset)).date()
+    return format_date_ru(local_day)
 
 @beartype
 def _build_target_kcal_message(
@@ -597,6 +606,9 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
                 height_cm=height_cm,
                 has_bad_habits=has_bad_habits,
                 target_kcal=targets.target_kcal,
+                target_proteins=targets.proteins_g,
+                target_fats=targets.fats_g,
+                target_carbs=targets.carbs_g,
             )
     except Exception:
         logger.exception("Не удалось сохранить фазу 2 telegram_id=%s", telegram_id)
@@ -624,14 +636,12 @@ async def _finish_phase2(message: Message, state: FSMContext, *, telegram_id: in
     )
 
     full_summary = _build_full_summary(
+        registered_on=_format_registration_date(saved.created_at, saved.utc_offset_minutes),
         name=name,
-        age=age,
-        sex=sex,
         lifestyle=lifestyle,
         goal=goal,
         weight_kg=weight_f,
         height_cm=height_cm,
-        has_bad_habits=has_bad_habits,
         is_admin=saved.adm,
     )
     await message.bot.send_message(chat_id=message.chat.id, text=full_summary)

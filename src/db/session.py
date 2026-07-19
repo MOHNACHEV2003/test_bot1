@@ -77,6 +77,15 @@ async def _ensure_users_schema_columns(connection: AsyncConnection) -> None:
     if "target_kcal" not in columns:
         await connection.execute(text("ALTER TABLE users ADD COLUMN target_kcal INTEGER"))
         logger.info("Добавлена колонка users.target_kcal")
+    if "target_proteins" not in columns:
+        await connection.execute(text("ALTER TABLE users ADD COLUMN target_proteins INTEGER"))
+        logger.info("Добавлена колонка users.target_proteins")
+    if "target_fats" not in columns:
+        await connection.execute(text("ALTER TABLE users ADD COLUMN target_fats INTEGER"))
+        logger.info("Добавлена колонка users.target_fats")
+    if "target_carbs" not in columns:
+        await connection.execute(text("ALTER TABLE users ADD COLUMN target_carbs INTEGER"))
+        logger.info("Добавлена колонка users.target_carbs")
 
     await _ensure_weight_kg_nullable(connection)
 
@@ -109,6 +118,9 @@ async def _ensure_weight_kg_nullable(connection: AsyncConnection) -> None:
                 height_cm INTEGER,
                 has_bad_habits BOOLEAN,
                 target_kcal INTEGER,
+                target_proteins INTEGER,
+                target_fats INTEGER,
+                target_carbs INTEGER,
                 lifestyle VARCHAR(32) NOT NULL,
                 goal VARCHAR(32) NOT NULL,
                 utc_offset_minutes INTEGER,
@@ -125,12 +137,14 @@ async def _ensure_weight_kg_nullable(connection: AsyncConnection) -> None:
             """
             INSERT INTO users_new (
                 id, telegram_id, name, age, sex, weight_kg, height_cm,
-                has_bad_habits, target_kcal, lifestyle, goal, utc_offset_minutes,
+                has_bad_habits, target_kcal, target_proteins, target_fats, target_carbs,
+                lifestyle, goal, utc_offset_minutes,
                 adm, subscription_active, balance, created_at
             )
             SELECT
                 id, telegram_id, name, age, sex, weight_kg, height_cm,
-                has_bad_habits, target_kcal, lifestyle, goal, utc_offset_minutes,
+                has_bad_habits, target_kcal, target_proteins, target_fats, target_carbs,
+                lifestyle, goal, utc_offset_minutes,
                 adm, subscription_active, balance, created_at
             FROM users
             """

@@ -82,6 +82,19 @@ def format_date_ru(value: date) -> str:
 
 
 @beartype
+def local_month_bounds(offset_minutes: int) -> tuple[datetime, datetime]:
+    """Начало текущего месяца и начало следующего в поясе пользователя."""
+    today = local_today(offset_minutes)
+    tz = timezone_from_offset(offset_minutes)
+    month_start = datetime(today.year, today.month, 1, tzinfo=tz)
+    if today.month == 12:
+        month_end = datetime(today.year + 1, 1, 1, tzinfo=tz)
+    else:
+        month_end = datetime(today.year, today.month + 1, 1, tzinfo=tz)
+    return month_start, month_end
+
+
+@beartype
 def local_day_bounds(chosen: date, offset_minutes: int) -> tuple[datetime, datetime]:
     """Начало выбранного дня и начало следующего в поясе пользователя."""
     tz = timezone_from_offset(offset_minutes)
