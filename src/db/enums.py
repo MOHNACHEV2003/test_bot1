@@ -47,3 +47,19 @@ GOAL_LABELS: dict[Goal, str] = {
     Goal.MAINTAIN: "Поддерживать текущий вес",
     Goal.IMPROVE_HEALTH: "Улучшить самочувствие и привычки",
 }
+
+# Коэффициенты активности (TDEE = BMR × коэффициент).
+LIFESTYLE_MULTIPLIERS: dict[Lifestyle, float] = {
+    Lifestyle.SEDENTARY: 1.2,
+    Lifestyle.LIGHT: 1.375,
+    Lifestyle.MODERATE: 1.465,
+    Lifestyle.HIGH: 1.55,
+}
+
+# Сдвиг целевых ккал относительно TDEE.
+GOAL_KCAL_DELTA: dict[Goal, int] = {
+    Goal.LOSE_WEIGHT: -150,
+    Goal.GAIN_MUSCLE: 150,
+    Goal.MAINTAIN: 0,
+    Goal.IMPROVE_HEALTH: 0,
+}

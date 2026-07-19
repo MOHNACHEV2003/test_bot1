@@ -19,10 +19,13 @@ class TimezoneOption:
         return f"{format_utc_offset(self.offset_minutes)} ({self.city_example})"
 
 
+# Дефолт при регистрации (позже — смена в настройках).
+MOSCOW_UTC_OFFSET_MINUTES: int = 3 * 60
+
 # Часовые пояса России (фиксированные смещения, без DST).
 TIMEZONE_OPTIONS: tuple[TimezoneOption, ...] = (
     TimezoneOption(2 * 60, "Калининград"),
-    TimezoneOption(3 * 60, "Москва"),
+    TimezoneOption(MOSCOW_UTC_OFFSET_MINUTES, "Москва"),
     TimezoneOption(4 * 60, "Самара"),
     TimezoneOption(5 * 60, "Екатеринбург"),
     TimezoneOption(6 * 60, "Омск"),

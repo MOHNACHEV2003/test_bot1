@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.admin import is_admin_telegram_id
 from src.db.enums import Goal, Lifestyle, Sex
-from src.db.models import DailyEntry, User
+from src.db.models import DailyEntry, RegistrationProgress, User
 from src.parsing.daily_entry import calc_kkals_from_macros
 
 logger = logging.getLogger(__name__)
@@ -20,6 +20,28 @@ async def get_user_by_telegram_id(session: AsyncSession, telegram_id: int) -> Us
     """Найти пользователя по Telegram ID."""
     result = await session.execute(select(User).where(User.telegram_id == telegram_id))
     return result.scalar_one_or_none()
+
+
+@beartype
+async def get_registration_progress(
+    session: AsyncSession,
+    user_id: int,
+) -> RegistrationProgress | None:
+    """Найти прогресс регистрации по user_id."""
+    result = await session.execute(
+        select(RegistrationProgress).where(RegistrationProgress.user_id == user_id)
+    )
+    return result.scalar_one_or_none()
+
+
+@beartype
+async def is_registration_complete(session: AsyncSession, telegram_id: int) -> bool:
+    """True, если обе фазы регистрации завершены."""
+    user = await get_user_by_telegram_id(session, telegram_id)
+    if user is None:
+        return False
+    progress = await get_registration_progress(session, user.id)
+    return progress is not None and progress.finish_2nd
 
 
 @beartype
@@ -40,25 +62,27 @@ async def delete_user_by_telegram_id(session: AsyncSession, telegram_id: int) ->
 
 
 @beartype
-async def create_user(
+async def create_user_phase1(
     session: AsyncSession,
     telegram_id: int,
     name: str,
     age: int,
     sex: Sex,
-    weight_kg: float,
     lifestyle: Lifestyle,
     goal: Goal,
     utc_offset_minutes: int,
 ) -> User:
-    """Создать профиль пользователя после регистрации."""
+    """Создать профиль после 1-й фазы (без веса/роста) и отметить finish_1st."""
     is_admin = is_admin_telegram_id(telegram_id)
     user = User(
         telegram_id=telegram_id,
         name=name,
         age=age,
         sex=sex.value,
-        weight_kg=weight_kg,
+        weight_kg=None,
+        height_cm=None,
+        has_bad_habits=None,
+        target_kcal=None,
         lifestyle=lifestyle.value,
         goal=goal.value,
         utc_offset_minutes=utc_offset_minutes,
@@ -66,25 +90,82 @@ async def create_user(
     )
     session.add(user)
     try:
+        await session.flush()
+        session.add(
+            RegistrationProgress(
+                user_id=user.id,
+                finish_1st=True,
+                finish_2nd=False,
+            )
+        )
         await session.commit()
         await session.refresh(user)
     except Exception:
         await session.rollback()
-        logger.exception("Ошибка сохранения пользователя telegram_id=%s", telegram_id)
+        logger.exception("Ошибка сохранения фазы 1 telegram_id=%s", telegram_id)
         raise
     logger.info(
-        "Создан пользователь id=%s telegram_id=%s name=%s age=%s sex=%s weight=%s "
-        "lifestyle=%s goal=%s utc_offset_minutes=%s adm=%s",
+        "Фаза 1: user id=%s telegram_id=%s name=%s age=%s sex=%s lifestyle=%s goal=%s adm=%s",
         user.id,
         user.telegram_id,
         user.name,
         user.age,
         user.sex,
-        user.weight_kg,
         user.lifestyle,
         user.goal,
-        user.utc_offset_minutes,
         user.adm,
+    )
+    return user
+
+
+@beartype
+async def complete_user_phase2(
+    session: AsyncSession,
+    telegram_id: int,
+    *,
+    name: str,
+    age: int,
+    sex: Sex,
+    lifestyle: Lifestyle,
+    goal: Goal,
+    weight_kg: float,
+    height_cm: int,
+    has_bad_habits: bool,
+    target_kcal: int,
+) -> User | None:
+    """Дописать фазу 2, обновить поля профиля и отметить finish_2nd."""
+    user = await get_user_by_telegram_id(session, telegram_id)
+    if user is None:
+        return None
+    progress = await get_registration_progress(session, user.id)
+    if progress is None:
+        return None
+
+    user.name = name
+    user.age = age
+    user.sex = sex.value
+    user.lifestyle = lifestyle.value
+    user.goal = goal.value
+    user.weight_kg = weight_kg
+    user.height_cm = height_cm
+    user.has_bad_habits = has_bad_habits
+    user.target_kcal = target_kcal
+    progress.finish_2nd = True
+
+    try:
+        await session.commit()
+        await session.refresh(user)
+    except Exception:
+        await session.rollback()
+        logger.exception("Ошибка сохранения фазы 2 telegram_id=%s", telegram_id)
+        raise
+    logger.info(
+        "Фаза 2: user id=%s weight=%s height=%s habits=%s target_kcal=%s",
+        user.id,
+        user.weight_kg,
+        user.height_cm,
+        user.has_bad_habits,
+        user.target_kcal,
     )
     return user
 

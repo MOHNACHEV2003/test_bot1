@@ -20,7 +20,13 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     age: Mapped[int] = mapped_column(Integer, nullable=False)
     sex: Mapped[str] = mapped_column(String(16), nullable=False)
-    weight_kg: Mapped[float] = mapped_column(Float, nullable=False)
+    # Вес и рост заполняются во 2-й фазе регистрации.
+    weight_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    height_cm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Алкоголь / курение (даже редко) — один флаг «да/нет».
+    has_bad_habits: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Целевые ккал (Миффлин–Сан Жеор × активность ± цель).
+    target_kcal: Mapped[int | None] = mapped_column(Integer, nullable=True)
     lifestyle: Mapped[str] = mapped_column(String(32), nullable=False)
     goal: Mapped[str] = mapped_column(String(32), nullable=False)
     # Смещение от UTC в минутах (например 180 = UTC+3). None — ещё не выбирал.
@@ -41,6 +47,29 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    registration_progress: Mapped[RegistrationProgress | None] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+
+
+class RegistrationProgress(Base):
+    """Прогресс двухфазной регистрации пользователя."""
+
+    __tablename__ = "registration_progress"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    finish_1st: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    finish_2nd: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    user: Mapped[User] = relationship(back_populates="registration_progress")
 
 
 class DailyEntry(Base):

@@ -48,7 +48,8 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
 async def _ensure_users_schema_columns(connection: AsyncConnection) -> None:
     """Добавить недостающие колонки users для уже существующей SQLite-базы."""
     result = await connection.execute(text("PRAGMA table_info(users)"))
-    columns = {row[1] for row in result.fetchall()}
+    columns_info = result.fetchall()
+    columns = {row[1] for row in columns_info}
     if "utc_offset_minutes" not in columns:
         await connection.execute(text("ALTER TABLE users ADD COLUMN utc_offset_minutes INTEGER"))
         logger.info("Добавлена колонка users.utc_offset_minutes")
@@ -67,6 +68,81 @@ async def _ensure_users_schema_columns(connection: AsyncConnection) -> None:
             text("ALTER TABLE users ADD COLUMN balance INTEGER NOT NULL DEFAULT 0")
         )
         logger.info("Добавлена колонка users.balance")
+    if "height_cm" not in columns:
+        await connection.execute(text("ALTER TABLE users ADD COLUMN height_cm INTEGER"))
+        logger.info("Добавлена колонка users.height_cm")
+    if "has_bad_habits" not in columns:
+        await connection.execute(text("ALTER TABLE users ADD COLUMN has_bad_habits BOOLEAN"))
+        logger.info("Добавлена колонка users.has_bad_habits")
+    if "target_kcal" not in columns:
+        await connection.execute(text("ALTER TABLE users ADD COLUMN target_kcal INTEGER"))
+        logger.info("Добавлена колонка users.target_kcal")
+
+    await _ensure_weight_kg_nullable(connection)
+
+
+@beartype
+async def _ensure_weight_kg_nullable(connection: AsyncConnection) -> None:
+    """SQLite: сделать users.weight_kg nullable (фаза 1 сохраняет профиль без веса)."""
+    result = await connection.execute(text("PRAGMA table_info(users)"))
+    rows = result.fetchall()
+    weight_row = next((row for row in rows if row[1] == "weight_kg"), None)
+    if weight_row is None:
+        return
+    # PRAGMA table_info: (cid, name, type, notnull, dflt_value, pk)
+    if int(weight_row[3]) == 0:
+        return
+
+    logger.info("Миграция: users.weight_kg NOT NULL → NULL (пересоздание таблицы)")
+    # FK на users мешают DROP — временно отключаем.
+    await connection.execute(text("PRAGMA foreign_keys=OFF"))
+    await connection.execute(
+        text(
+            """
+            CREATE TABLE users_new (
+                id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                name VARCHAR(100) NOT NULL,
+                age INTEGER NOT NULL,
+                sex VARCHAR(16) NOT NULL,
+                weight_kg FLOAT,
+                height_cm INTEGER,
+                has_bad_habits BOOLEAN,
+                target_kcal INTEGER,
+                lifestyle VARCHAR(32) NOT NULL,
+                goal VARCHAR(32) NOT NULL,
+                utc_offset_minutes INTEGER,
+                adm BOOLEAN NOT NULL DEFAULT 0,
+                subscription_active BOOLEAN NOT NULL DEFAULT 0,
+                balance INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+    await connection.execute(
+        text(
+            """
+            INSERT INTO users_new (
+                id, telegram_id, name, age, sex, weight_kg, height_cm,
+                has_bad_habits, target_kcal, lifestyle, goal, utc_offset_minutes,
+                adm, subscription_active, balance, created_at
+            )
+            SELECT
+                id, telegram_id, name, age, sex, weight_kg, height_cm,
+                has_bad_habits, target_kcal, lifestyle, goal, utc_offset_minutes,
+                adm, subscription_active, balance, created_at
+            FROM users
+            """
+        )
+    )
+    await connection.execute(text("DROP TABLE users"))
+    await connection.execute(text("ALTER TABLE users_new RENAME TO users"))
+    await connection.execute(
+        text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_telegram_id ON users (telegram_id)")
+    )
+    await connection.execute(text("PRAGMA foreign_keys=ON"))
+    logger.info("Миграция users.weight_kg завершена")
 
 
 @beartype

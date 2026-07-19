@@ -10,7 +10,6 @@ from aiogram.types import (
 from beartype import beartype
 
 from src.db.enums import GOAL_LABELS, LIFESTYLE_LABELS, SEX_LABELS, Goal, Lifestyle, Sex
-from src.timezones import TIMEZONE_OPTIONS
 
 REGISTER_BUTTON_TEXT = "Зарегистрироваться"
 
@@ -33,16 +32,10 @@ class RegGoalCb(CallbackData, prefix="reg_goal"):
     value: str
 
 
-class RegTzCb(CallbackData, prefix="reg_tz"):
-    """Callback выбора часового пояса при регистрации."""
+class RegBadHabitsCb(CallbackData, prefix="reg_habits"):
+    """Callback: есть ли вредные привычки (алкоголь / курение)."""
 
-    offset_min: int
-
-
-class RegCleanupCb(CallbackData, prefix="reg_clean"):
-    """Callback: удалить или оставить историю чата выше приветствия."""
-
-    action: str  # "delete" | "keep"
+    value: str  # "yes" | "no"
 
 
 class RegEditCb(CallbackData, prefix="reg_edit"):
@@ -54,12 +47,13 @@ class RegEditCb(CallbackData, prefix="reg_edit"):
 
 EDIT_FIELD_LABELS: dict[str, str] = {
     "name": "Имя",
-    "age": "Возраст",
     "sex": "Пол",
-    "weight": "Вес",
+    "age": "Возраст",
     "lifestyle": "Образ жизни",
     "goal": "Цель",
-    "timezone": "Часовой пояс",
+    "weight": "Вес",
+    "height": "Рост",
+    "bad_habits": "Вредные привычки",
 }
 
 
@@ -74,22 +68,23 @@ def register_reply_keyboard() -> ReplyKeyboardMarkup:
 
 
 @beartype
-def sex_inline_keyboard() -> InlineKeyboardMarkup:
-    """Две кнопки выбора пола."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=SEX_LABELS[Sex.MALE],
-                    callback_data=RegSexCb(value=Sex.MALE.value).pack(),
-                ),
-                InlineKeyboardButton(
-                    text=SEX_LABELS[Sex.FEMALE],
-                    callback_data=RegSexCb(value=Sex.FEMALE.value).pack(),
-                ),
-            ]
+def sex_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
+    """Две кнопки выбора пола; опционально кнопка правки."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=SEX_LABELS[Sex.MALE],
+                callback_data=RegSexCb(value=Sex.MALE.value).pack(),
+            ),
+            InlineKeyboardButton(
+                text=SEX_LABELS[Sex.FEMALE],
+                callback_data=RegSexCb(value=Sex.FEMALE.value).pack(),
+            ),
         ]
-    )
+    ]
+    if with_edit:
+        rows.append(_edit_data_button_row())
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @beartype
@@ -129,24 +124,22 @@ def goal_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
 
 
 @beartype
-def timezone_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
-    """Кнопки UTC± с примером города; опционально кнопка правки данных."""
-    rows: list[list[InlineKeyboardButton]] = []
+def bad_habits_inline_keyboard(*, with_edit: bool = False) -> InlineKeyboardMarkup:
+    """Да/Нет по вредным привычкам; опционально кнопка правки."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="Да",
+                callback_data=RegBadHabitsCb(value="yes").pack(),
+            ),
+            InlineKeyboardButton(
+                text="Нет",
+                callback_data=RegBadHabitsCb(value="no").pack(),
+            ),
+        ]
+    ]
     if with_edit:
         rows.append(_edit_data_button_row())
-    row: list[InlineKeyboardButton] = []
-    for option in TIMEZONE_OPTIONS:
-        row.append(
-            InlineKeyboardButton(
-                text=option.button_label,
-                callback_data=RegTzCb(offset_min=option.offset_minutes).pack(),
-            )
-        )
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -187,27 +180,6 @@ def edit_fields_inline_keyboard(fields: list[str]) -> InlineKeyboardMarkup:
 
 
 @beartype
-def cleanup_choice_inline_keyboard() -> InlineKeyboardMarkup:
-    """Кнопки: удалить историю выше или оставить."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="❌ Удалить диалог выше",
-                    callback_data=RegCleanupCb(action="delete").pack(),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="✅ Оставить диалог",
-                    callback_data=RegCleanupCb(action="keep").pack(),
-                )
-            ],
-        ]
-    )
-
-
-@beartype
 def greeting_edit_inline_keyboard() -> InlineKeyboardMarkup:
-    """Кнопка последней правки данных на приветствии."""
+    """Кнопка правки данных на промежуточном приветствии."""
     return InlineKeyboardMarkup(inline_keyboard=[_edit_data_button_row()])

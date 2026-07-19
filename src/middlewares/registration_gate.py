@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, Message, TelegramObject
 from beartype import beartype
 
 from src.admin import is_admin_telegram_id
-from src.db.repository import get_user_by_telegram_id
+from src.db.repository import is_registration_complete
 from src.db.session import get_session_factory
 from src.handlers.registration import RegistrationStates
 from src.keyboards.registration import REGISTER_BUTTON_TEXT
@@ -25,8 +25,7 @@ _REG_CALLBACK_PREFIXES: tuple[str, ...] = (
     "reg_sex",
     "reg_life",
     "reg_goal",
-    "reg_tz",
-    "reg_clean",
+    "reg_habits",
     "reg_edit",
 )
 
@@ -51,29 +50,28 @@ def _is_registration_fsm(raw_state: str | None) -> bool:
 
 @beartype
 def _is_registration_callback(callback_data: str | None) -> bool:
-    """Пропустить callback'и кнопок регистрации (пол / образ жизни / цель)."""
+    """Пропустить callback'и кнопок регистрации."""
     if callback_data is None:
         return False
     return callback_data.startswith(_REG_CALLBACK_PREFIXES)
 
 
 @beartype
-async def _user_is_registered(telegram_id: int) -> bool:
-    """Есть ли пользователь в таблице users."""
+async def _user_registration_finished(telegram_id: int) -> bool:
+    """Обе фазы регистрации завершены."""
     session_factory = get_session_factory()
     async with session_factory() as session:
-        db_user = await get_user_by_telegram_id(session, telegram_id)
-        return db_user is not None
+        return await is_registration_complete(session, telegram_id)
 
 
 @beartype
-async def _is_allowed_for_guest(
+async def _is_allowed_for_incomplete(
     *,
     event: Message | CallbackQuery,
     raw_state: str | None,
     telegram_id: int,
 ) -> bool:
-    """Разрешён ли апдейт незарегистрированному (регистрация; /reset — только админ)."""
+    """Разрешён ли апдейт до конца регистрации (гости и незавершившие фазу 2)."""
     if _is_registration_fsm(raw_state):
         return True
 
@@ -110,7 +108,7 @@ async def _reply_admin_only(event: Message | CallbackQuery) -> None:
 
 
 class RegistrationGateMiddleware(BaseMiddleware):
-    """Шлюз: гости — только регистрация; /reset — только админ."""
+    """Шлюз: полный доступ только после finish_2nd; /reset — только админ."""
 
     async def __call__(
         self,
@@ -131,7 +129,7 @@ class RegistrationGateMiddleware(BaseMiddleware):
                 return None
 
         try:
-            is_registered = await _user_is_registered(from_user.id)
+            finished = await _user_registration_finished(from_user.id)
         except Exception:
             logger.exception(
                 "Шлюз регистрации: ошибка проверки users для telegram_id=%s",
@@ -140,7 +138,7 @@ class RegistrationGateMiddleware(BaseMiddleware):
             await _reply_gate_hint(event)
             return None
 
-        if is_registered:
+        if finished:
             return await handler(event, data)
 
         state: FSMContext | None = data.get("state")
@@ -148,7 +146,7 @@ class RegistrationGateMiddleware(BaseMiddleware):
         if raw_state is None and state is not None:
             raw_state = await state.get_state()
 
-        if await _is_allowed_for_guest(
+        if await _is_allowed_for_incomplete(
             event=event,
             raw_state=raw_state,
             telegram_id=from_user.id,
@@ -156,7 +154,7 @@ class RegistrationGateMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         logger.info(
-            "Шлюз: отказ незарегистрированному telegram_id=%s",
+            "Шлюз: отказ незавершившему регистрацию telegram_id=%s",
             from_user.id,
         )
         await _reply_gate_hint(event)
