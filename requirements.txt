@@ -1,0 +1,11 @@
+# Runtime-зависимости для Bothost / Docker (зеркало pyproject.toml)
+aiogram>=3.29.1
+aiohttp-socks>=0.11.0
+aiosqlite>=0.22.1
+apscheduler>=3.11.3
+beartype>=0.22.9
+openai>=2.45.0
+pydantic>=2.13.4
+pydantic-settings>=2.14.2
+python-dotenv>=1.2.2
+sqlalchemy>=2.0.51
