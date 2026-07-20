@@ -35,7 +35,7 @@ class User(Base):
     goal: Mapped[str] = mapped_column(String(32), nullable=False)
     # Смещение от UTC в минутах (например 180 = UTC+3). None — ещё не выбирал.
     utc_offset_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # True только для владельца бота (telegram_id == ADMIN_TELEGRAM_ID).
+    # True для telegram_id из ADMIN_TELEGRAM_IDS (выставляется при регистрации).
     adm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # Пока без оплаты: всегда False при создании; позже — логика подписки.
     subscription_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -113,7 +113,7 @@ class TargetChangeLog(Base):
 
 
 class DailyEntry(Base):
-    """Дневная запись: вес и/или питание (БЖУ + ккал)."""
+    """Дневная запись: вес, питание (БЖУ + ккал) и/или тренировка."""
 
     __tablename__ = "daily_entries"
 
@@ -129,6 +129,8 @@ class DailyEntry(Base):
     fats: Mapped[int | None] = mapped_column(Integer, nullable=True)
     carbs: Mapped[int | None] = mapped_column(Integer, nullable=True)
     kkals: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Тренировка: True/False = заполнено; NULL = ещё не отмечали.
+    gym: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Имя колонки в БД — datetime; в Python атрибут datetime_
     datetime_: Mapped[datetime] = mapped_column(
         "datetime",

@@ -319,12 +319,13 @@ async def update_user_utc_offset(
 
 @beartype
 def daily_entry_has_data(entry: DailyEntry) -> bool:
-    """Есть ли в записи вес или хотя бы одно поле БЖУ."""
+    """Есть ли в записи вес, БЖУ или отметка тренировки."""
     return (
         entry.weight is not None
         or entry.proteins is not None
         or entry.fats is not None
         or entry.carbs is not None
+        or entry.gym is not None
     )
 
 
@@ -400,6 +401,8 @@ async def _merge_day_rows(session: AsyncSession, rows: list[DailyEntry]) -> Dail
             primary.fats = other.fats
             primary.carbs = other.carbs
             primary.kkals = other.kkals
+        if other.gym is not None:
+            primary.gym = other.gym
         await session.delete(other)
     await session.flush()
     return primary
@@ -419,10 +422,12 @@ async def upsert_daily_entry(
     fats: int | None = None,
     carbs: int | None = None,
     set_macros: bool = False,
+    gym: bool | None = None,
+    set_gym: bool = False,
 ) -> DailyEntry:
-    """Создать или обновить единственную запись за день (вес и/или БЖУ)."""
-    if not set_weight and not set_macros:
-        msg = "upsert_daily_entry: нужен set_weight и/или set_macros"
+    """Создать или обновить единственную запись за день (вес / БЖУ / тренировка)."""
+    if not set_weight and not set_macros and not set_gym:
+        msg = "upsert_daily_entry: нужен set_weight, set_macros и/или set_gym"
         raise ValueError(msg)
 
     rows = await list_daily_entries_for_day(session, user_id, day_start, day_end)
@@ -435,6 +440,7 @@ async def upsert_daily_entry(
                 fats=fats if set_macros else None,
                 carbs=carbs if set_macros else None,
                 kkals=calc_kkals_from_macros(proteins, fats, carbs) if set_macros else None,
+                gym=gym if set_gym else None,
                 datetime_=entry_datetime,
             )
             session.add(entry)
@@ -448,6 +454,8 @@ async def upsert_daily_entry(
                 entry.fats = fats
                 entry.carbs = carbs
                 entry.kkals = calc_kkals_from_macros(proteins, fats, carbs)
+            if set_gym:
+                entry.gym = gym
 
         await session.commit()
         await session.refresh(entry)
@@ -457,7 +465,8 @@ async def upsert_daily_entry(
         raise
 
     logger.info(
-        "Upsert записи id=%s user_id=%s weight=%s proteins=%s fats=%s carbs=%s kkals=%s datetime=%s",
+        "Upsert записи id=%s user_id=%s weight=%s proteins=%s fats=%s carbs=%s "
+        "kkals=%s gym=%s datetime=%s",
         entry.id,
         entry.user_id,
         entry.weight,
@@ -465,6 +474,7 @@ async def upsert_daily_entry(
         entry.fats,
         entry.carbs,
         entry.kkals,
+        entry.gym,
         entry.datetime_,
     )
     return entry

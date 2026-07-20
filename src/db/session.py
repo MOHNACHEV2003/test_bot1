@@ -98,6 +98,18 @@ async def _ensure_users_schema_columns(connection: AsyncConnection) -> None:
         logger.info("Добавлена колонка users.header_targets_message_id")
 
     await _ensure_weight_kg_nullable(connection)
+    await _ensure_daily_entries_gym_column(connection)
+
+
+@beartype
+async def _ensure_daily_entries_gym_column(connection: AsyncConnection) -> None:
+    """Добавить daily_entries.gym (nullable bool) для существующей SQLite-базы."""
+    result = await connection.execute(text("PRAGMA table_info(daily_entries)"))
+    columns = {row[1] for row in result.fetchall()}
+    if "gym" in columns:
+        return
+    await connection.execute(text("ALTER TABLE daily_entries ADD COLUMN gym BOOLEAN"))
+    logger.info("Добавлена колонка daily_entries.gym")
 
 
 @beartype

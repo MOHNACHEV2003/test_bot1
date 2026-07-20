@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, StateFilter
@@ -17,32 +17,35 @@ from src.db.repository import (
     daily_entry_has_data,
     get_daily_entry_for_day,
     get_user_by_telegram_id,
+    list_daily_entries_between,
     target_change_limit,
     upsert_daily_entry,
     update_user_utc_offset,
 )
 from src.db.session import get_session_factory
 from src.keyboards.cabinet import publish_cabinet_card
-from src.nutrition.header_text import build_target_kcal_message
 from src.keyboards.day_entry import (
-    DayActionCb,
-    DayDateMenuCb,
     DayDayCb,
+    DayFieldFlags,
+    DayGymCb,
     DayMetricCb,
     DayMonthCb,
+    DayQuickDateCb,
     DayTzCb,
     DayYearCb,
+    EditDataCb,
     custom_date_progress,
-    date_menu_inline_keyboard,
-    date_menu_prompt,
     day_inline_keyboard,
-    entry_action_inline_keyboard,
+    edit_data_inline_keyboard,
+    gym_choice_inline_keyboard,
     metric_choice_inline_keyboard,
     month_inline_keyboard,
+    quick_dates_inline_keyboard,
     timezone_inline_keyboard,
     year_inline_keyboard,
 )
 from src.nutrition.deviation import format_norm_comparison_block, targets_from_user
+from src.nutrition.header_text import build_target_kcal_message
 from src.parsing.daily_entry import parse_macros_line
 from src.parsing.target_change import (
     calc_carbs_from_kcal_pf,
@@ -59,7 +62,6 @@ from src.timezones import (
     local_day_bounds,
     local_month_bounds,
     local_today,
-    local_yesterday,
     timezone_from_offset,
 )
 from src.ui.context_messages import (
@@ -70,6 +72,7 @@ from src.ui.context_messages import (
     get_day_entry_message_ids,
     get_norm_message_id,
     get_protected_message_ids,
+    publish_context_message,
     set_day_entry_message_ids,
     set_norm_message_id,
     sync_header_ids_from_user,
@@ -134,17 +137,18 @@ _TARGET_LIMIT_MSG = (
 
 
 class DayEntryStates(StatesGroup):
-    """Шаги выбора даты, ввода веса/БЖУ и смены нормы."""
+    """Шаги выбора даты, ввода веса/БЖУ/тренировки и смены нормы."""
 
     waiting_timezone = State()  # запасной путь, если в профиле ещё нет TZ
-    waiting_action_choice = State()
-    waiting_date_menu = State()
+    waiting_quick_dates = State()
     waiting_custom_year = State()
     waiting_custom_month = State()
     waiting_custom_day = State()
     waiting_metric_choice = State()
     waiting_weight = State()
     waiting_macros = State()
+    waiting_gym = State()
+    waiting_edit_data_menu = State()
     waiting_target_reason = State()
     waiting_target_kcal = State()
     waiting_target_protein = State()
@@ -260,7 +264,7 @@ def _format_day_prompt(
     *,
     comparison_block: str | None = None,
 ) -> str:
-    """Текст после выбора даты: пусто или одна запись (вес/БЖУ)."""
+    """Текст после выбора даты: пусто или одна запись (вес/БЖУ/тренировка)."""
     label = format_date_ru(chosen)
     if entry is None or not daily_entry_has_data(entry):
         return (
@@ -277,10 +281,14 @@ def _format_day_prompt(
         fats = "—" if entry.fats is None else str(entry.fats)
         carbs = "—" if entry.carbs is None else str(entry.carbs)
         macros_text = f"{proteins}/{fats}/{carbs}"
+    if entry.gym is None:
+        gym_text = "—"
+    else:
+        gym_text = "была" if entry.gym else "не было"
 
     text = (
         f"На {label} уже есть запись:\n"
-        f"Вес: {weight_text}  БЖУ: {macros_text}\n"
+        f"Вес: {weight_text}  БЖУ: {macros_text}  Тренировка: {gym_text}\n"
     )
     if comparison_block is not None:
         text += f"\n{comparison_block}\n"
@@ -349,7 +357,7 @@ async def begin_day_setup(
     state: FSMContext,
     db_user: User,
 ) -> None:
-    """Открыть конструктор даты (при отсутствии TZ в профиле — сначала пояс)."""
+    """Открыть быстрые даты (при отсутствии TZ в профиле — сначала пояс)."""
     old_day_ids = await get_day_entry_message_ids(state)
     await clear_context_messages(bot, chat_id, state, also_delete=old_day_ids)
     await set_day_entry_message_ids(state, [])
@@ -372,31 +380,160 @@ async def begin_day_setup(
 
     offset = db_user.utc_offset_minutes
     await state.update_data({_UTC_OFFSET_KEY: offset})
-    await _send_action_choice(bot=bot, chat_id=chat_id, state=state)
+    await _send_quick_dates(
+        bot=bot,
+        chat_id=chat_id,
+        state=state,
+        db_user=db_user,
+        offset_minutes=offset,
+    )
 
 
 @beartype
-async def _send_action_choice(
+async def begin_edit_data_menu(
     *,
     bot: Bot,
     chat_id: int,
     state: FSMContext,
 ) -> None:
-    """Показать выбор: создать запись или изменить норму обмена."""
-    await state.set_state(DayEntryStates.waiting_action_choice)
+    """Показать подменю «Изменить данные» из ЛК."""
+    old_day_ids = await get_day_entry_message_ids(state)
+    await clear_context_messages(bot, chat_id, state, also_delete=old_day_ids)
+    await set_day_entry_message_ids(state, [])
+    await clear_state_keep_ui(state, keep_day_entry=False)
+    await state.set_state(DayEntryStates.waiting_edit_data_menu)
     await _bot_send_tracked(
         bot,
         chat_id,
         state,
-        "Что сделаем?",
-        reply_markup=entry_action_inline_keyboard(),
+        "Что хотите изменить?",
+        reply_markup=edit_data_inline_keyboard(),
     )
+
+
+@beartype
+async def _load_quick_date_flags(
+    *,
+    user_id: int,
+    today: date,
+    offset_minutes: int,
+) -> list[DayFieldFlags]:
+    """Статусы заполненности за сегодня и 4 предыдущих дня."""
+    window_start = today - timedelta(days=4)
+    range_start, _ = local_day_bounds(window_start, offset_minutes)
+    _, range_end = local_day_bounds(today, offset_minutes)
+    empty = DayFieldFlags(has_weight=False, has_macros=False, has_gym=False)
+    try:
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            rows = await list_daily_entries_between(
+                session, user_id, range_start, range_end
+            )
+    except Exception:
+        logger.exception("Не удалось загрузить записи за 5 дней user_id=%s", user_id)
+        return [empty] * 5
+
+    tz = timezone_from_offset(offset_minutes)
+    by_date: dict[date, list[DailyEntry]] = {}
+    for entry in rows:
+        local_date = entry.datetime_.astimezone(tz).date()
+        by_date.setdefault(local_date, []).append(entry)
+
+    flags: list[DayFieldFlags] = []
+    for day_offset in range(5):
+        day = today - timedelta(days=day_offset)
+        day_rows = by_date.get(day, [])
+        if not day_rows:
+            flags.append(empty)
+            continue
+        has_weight = any(row.weight is not None for row in day_rows)
+        has_macros = any(
+            row.proteins is not None or row.fats is not None or row.carbs is not None
+            for row in day_rows
+        )
+        has_gym = any(row.gym is not None for row in day_rows)
+        flags.append(
+            DayFieldFlags(has_weight=has_weight, has_macros=has_macros, has_gym=has_gym)
+        )
+    return flags
+
+
+@beartype
+async def _send_quick_dates(
+    *,
+    bot: Bot,
+    chat_id: int,
+    state: FSMContext,
+    db_user: User,
+    offset_minutes: int,
+) -> None:
+    """Показать 5 быстрых дат и кнопку «другая запись»."""
+    today = local_today(offset_minutes)
+    flags = await _load_quick_date_flags(
+        user_id=db_user.id,
+        today=today,
+        offset_minutes=offset_minutes,
+    )
+    await state.set_state(DayEntryStates.waiting_quick_dates)
+    await _bot_send_tracked(
+        bot,
+        chat_id,
+        state,
+        "Выберите день для записи:",
+        reply_markup=quick_dates_inline_keyboard(today, flags),
+    )
+
+
+@beartype
+async def begin_target_change(
+    *,
+    bot: Bot,
+    chat_id: int,
+    telegram_id: int,
+    state: FSMContext,
+    offset_minutes: int,
+) -> None:
+    """Старт смены основного обмена (лимит → причина → ккал/БЖУ)."""
+    session_factory = get_session_factory()
+    try:
+        async with session_factory() as session:
+            db_user = await get_user_by_telegram_id(session, telegram_id)
+            if db_user is None:
+                await bot.send_message(chat_id, "Сначала /start и регистрация.")
+                await clear_state_keep_ui(state)
+                return
+            month_start, month_end = local_month_bounds(offset_minutes)
+            used = await count_target_changes_in_month(
+                session, db_user.id, month_start, month_end
+            )
+    except Exception:
+        logger.exception(
+            "Не удалось проверить лимит смены нормы telegram_id=%s",
+            telegram_id,
+        )
+        await bot.send_message(chat_id, "Не удалось проверить лимит. Попробуйте позже.")
+        return
+
+    await state.update_data({_UTC_OFFSET_KEY: offset_minutes})
+    if used >= target_change_limit():
+        await _finish_target_change_ui(
+            bot=bot,
+            chat_id=chat_id,
+            telegram_id=telegram_id,
+            state=state,
+            summary_text=_TARGET_LIMIT_MSG,
+        )
+        return
+
+    await state.set_state(DayEntryStates.waiting_target_reason)
+    sent = await bot.send_message(chat_id, _TARGET_REASON_HELP)
+    await _track_day_message(state, sent.message_id)
 
 
 @router.message(Command("add_date"))
 @beartype
 async def cmd_add_date(message: Message, state: FSMContext) -> None:
-    """Команда «Добавить дату»: открыть меню вчера / сегодня / другая дата."""
+    """Команда «Добавить дату»: открыть меню быстрых дат."""
     user = message.from_user
     if user is None:
         await message.answer("Не удалось определить пользователя.")
@@ -422,27 +559,6 @@ async def cmd_add_date(message: Message, state: FSMContext) -> None:
 
 
 @beartype
-async def _send_date_menu(
-    *,
-    bot: Bot,
-    chat_id: int,
-    state: FSMContext,
-    offset_minutes: int,
-) -> None:
-    """Показать меню «вчера / сегодня / другая дата»."""
-    today = local_today(offset_minutes)
-    yesterday = local_yesterday(offset_minutes)
-    await state.set_state(DayEntryStates.waiting_date_menu)
-    await _bot_send_tracked(
-        bot,
-        chat_id,
-        state,
-        date_menu_prompt(format_date_ru(today), format_date_ru(yesterday)),
-        reply_markup=date_menu_inline_keyboard(),
-    )
-
-
-@beartype
 async def _finish_date_selection(
     *,
     callback: CallbackQuery,
@@ -450,7 +566,7 @@ async def _finish_date_selection(
     offset_minutes: int,
     chosen: date,
 ) -> None:
-    """Сохранить дату, сообщить про существующие данные и предложить Вес / БЖУ."""
+    """Сохранить дату, сообщить про существующие данные и предложить метрики."""
     await state.update_data(
         {
             _ENTRY_DATE_KEY: chosen.isoformat(),
@@ -467,7 +583,6 @@ async def _finish_date_selection(
         offset_minutes=offset_minutes,
     )
     db_user = await _load_registered_user(callback.from_user.id)
-    show_back = day_entry is not None and daily_entry_has_data(day_entry)
     text = _format_day_prompt(
         day_entry,
         chosen,
@@ -483,7 +598,7 @@ async def _finish_date_selection(
             msg,
             state,
             text,
-            reply_markup=metric_choice_inline_keyboard(show_back_to_cabinet=show_back),
+            reply_markup=metric_choice_inline_keyboard(),
         )
         await _delete_prompt_message(msg)
     else:
@@ -494,7 +609,7 @@ async def _finish_date_selection(
         callback.from_user.id,
         chosen.isoformat(),
         offset_minutes,
-        show_back,
+        day_entry is not None and daily_entry_has_data(day_entry),
     )
 
 
@@ -520,13 +635,13 @@ async def _read_entry_session(
 
 @beartype
 async def _offer_metric_choice_again(message: Message, state: FSMContext, chosen: date) -> None:
-    """После сохранения снова предложить Вес / БЖУ и выход в ЛК."""
+    """После сохранения снова предложить метрики и выход в ЛК."""
     await state.set_state(DayEntryStates.waiting_metric_choice)
     await _answer_tracked(
         message,
         state,
         f"Можно изменить данные за {format_date_ru(chosen)} или вернуться в ЛК.",
-        reply_markup=metric_choice_inline_keyboard(show_back_to_cabinet=True),
+        reply_markup=metric_choice_inline_keyboard(),
     )
 
 
@@ -686,81 +801,114 @@ async def _publish_cabinet_from_message(message: Message, state: FSMContext) -> 
     await clear_state_keep_ui(state, keep_day_entry=False)
 
 
-@router.callback_query(StateFilter(DayEntryStates.waiting_action_choice), DayActionCb.filter())
+@router.callback_query(StateFilter(DayEntryStates.waiting_edit_data_menu), EditDataCb.filter())
 @beartype
-async def process_action_choice(
+async def process_edit_data_choice(
     callback: CallbackQuery,
-    callback_data: DayActionCb,
+    callback_data: EditDataCb,
     state: FSMContext,
 ) -> None:
-    """Создать запись (меню дат) или начать смену нормы обмена."""
+    """Подменю: смена основного обмена или заглушка личных данных."""
     msg = _callback_message(callback)
     data = await state.get_data()
     offset_raw = data.get(_UTC_OFFSET_KEY)
+    db_user = await _load_registered_user(callback.from_user.id)
     offset = (
         offset_raw
         if isinstance(offset_raw, int) and not isinstance(offset_raw, bool)
-        else MOSCOW_UTC_OFFSET_MINUTES
+        else (
+            db_user.utc_offset_minutes
+            if db_user is not None and db_user.utc_offset_minutes is not None
+            else MOSCOW_UTC_OFFSET_MINUTES
+        )
     )
 
-    if callback_data.action == "create_entry":
+    if callback_data.action == "profile":
         await callback.answer()
         if msg is not None:
             await _track_day_message(state, msg.message_id)
             await _delete_prompt_message(msg)
-        if msg is None or msg.bot is None:
-            return
-        await _send_date_menu(
-            bot=msg.bot,
-            chat_id=msg.chat.id,
-            state=state,
-            offset_minutes=offset,
-        )
-        return
-
-    if callback_data.action != "change_target":
-        await callback.answer("Неизвестный выбор.", show_alert=True)
-        return
-
-    session_factory = get_session_factory()
-    try:
-        async with session_factory() as session:
-            db_user = await get_user_by_telegram_id(session, callback.from_user.id)
-            if db_user is None:
-                await callback.answer("Сначала /start и регистрация.", show_alert=True)
-                await clear_state_keep_ui(state)
-                return
-            month_start, month_end = local_month_bounds(offset)
-            used = await count_target_changes_in_month(
-                session, db_user.id, month_start, month_end
+        if msg is not None and msg.bot is not None:
+            await publish_context_message(
+                msg.bot,
+                msg.chat.id,
+                state,
+                "Раздел «Изменить личные данные» пока в разработке. Скоро здесь появится функционал.",
             )
-    except Exception:
-        logger.exception(
-            "Не удалось проверить лимит смены нормы telegram_id=%s",
-            callback.from_user.id,
-        )
-        await callback.answer("Не удалось проверить лимит. Попробуйте позже.", show_alert=True)
+            await set_day_entry_message_ids(state, [])
+            await clear_state_keep_ui(state, keep_day_entry=False)
+        return
+
+    if callback_data.action != "target":
+        await callback.answer("Неизвестный выбор.", show_alert=True)
         return
 
     await callback.answer()
     if msg is not None:
         await _track_day_message(state, msg.message_id)
         await _delete_prompt_message(msg)
+    if msg is None or msg.bot is None:
+        return
+    await begin_target_change(
+        bot=msg.bot,
+        chat_id=msg.chat.id,
+        telegram_id=callback.from_user.id,
+        state=state,
+        offset_minutes=offset,
+    )
 
-    if used >= target_change_limit():
-        if msg is not None and msg.bot is not None:
-            await _finish_target_change_ui(
-                bot=msg.bot,
-                chat_id=msg.chat.id,
-                telegram_id=callback.from_user.id,
-                state=state,
-                summary_text=_TARGET_LIMIT_MSG,
+
+@router.callback_query(StateFilter(DayEntryStates.waiting_quick_dates), DayQuickDateCb.filter())
+@beartype
+async def process_quick_date(
+    callback: CallbackQuery,
+    callback_data: DayQuickDateCb,
+    state: FSMContext,
+) -> None:
+    """Обработать быструю дату (0…4) или конструктор другой даты (−1)."""
+    data = await state.get_data()
+    raw_offset = data.get(_UTC_OFFSET_KEY)
+    if not isinstance(raw_offset, int) or isinstance(raw_offset, bool):
+        db_user = await _load_registered_user(callback.from_user.id)
+        if db_user is None or db_user.utc_offset_minutes is None:
+            await callback.answer(
+                "Сначала выберите часовой пояс (/add_date или /reset).",
+                show_alert=True,
             )
+            await clear_state_keep_ui(state)
+            return
+        raw_offset = db_user.utc_offset_minutes
+        await state.update_data({_UTC_OFFSET_KEY: raw_offset})
+
+    offset = raw_offset
+    msg = _callback_message(callback)
+    day_offset = callback_data.day_offset
+
+    if day_offset == -1:
+        await state.set_state(DayEntryStates.waiting_custom_year)
+        await callback.answer()
+        if msg is not None:
+            await _track_day_message(state, msg.message_id)
+            await _answer_tracked(
+                msg,
+                state,
+                f"{custom_date_progress(None, None)}\nВыберите год:",
+                reply_markup=year_inline_keyboard(_custom_years(offset)),
+            )
+            await _delete_prompt_message(msg)
         return
 
-    await state.set_state(DayEntryStates.waiting_target_reason)
-    if msg is not None:
-        await _answer_tracked(msg, state, _TARGET_REASON_HELP)
+    if day_offset < 0 or day_offset > 4:
+        await callback.answer("Неизвестный вариант.", show_alert=True)
+        return
+
+    chosen = local_today(offset) - timedelta(days=day_offset)
+    await _finish_date_selection(
+        callback=callback,
+        state=state,
+        offset_minutes=offset,
+        chosen=chosen,
+    )
 
 
 @router.message(StateFilter(DayEntryStates.waiting_target_reason), F.text)
@@ -954,7 +1102,7 @@ async def process_metric_choice(
     callback_data: DayMetricCb,
     state: FSMContext,
 ) -> None:
-    """Перейти к вводу веса/БЖУ или вернуться в личный кабинет."""
+    """Перейти к вводу веса/БЖУ/тренировки или вернуться в личный кабинет."""
     msg = _callback_message(callback)
 
     if callback_data.action == "cabinet":
@@ -979,7 +1127,80 @@ async def process_metric_choice(
             await _delete_prompt_message(msg)
         return
 
+    if callback_data.action == "gym":
+        await state.set_state(DayEntryStates.waiting_gym)
+        await callback.answer()
+        if msg is not None:
+            await _track_day_message(state, msg.message_id)
+            await _answer_tracked(
+                msg,
+                state,
+                "Была ли тренировка в этот день?",
+                reply_markup=gym_choice_inline_keyboard(),
+            )
+            await _delete_prompt_message(msg)
+        return
+
     await callback.answer("Неизвестный выбор.", show_alert=True)
+
+
+@router.callback_query(StateFilter(DayEntryStates.waiting_gym), DayGymCb.filter())
+@beartype
+async def process_gym_choice(
+    callback: CallbackQuery,
+    callback_data: DayGymCb,
+    state: FSMContext,
+) -> None:
+    """Сохранить отметку тренировки и снова предложить метрики."""
+    msg = _callback_message(callback)
+    session_data = await _read_entry_session(state)
+    if session_data is None:
+        await callback.answer("Сессия сбилась. Нажмите «Сделать запись» в ЛК.", show_alert=True)
+        await clear_state_keep_ui(state)
+        return
+
+    chosen, offset_minutes = session_data
+    gym_value = callback_data.was == 1
+    day_start, day_end = local_day_bounds(chosen, offset_minutes)
+    entry_dt = _entry_datetime(chosen, offset_minutes)
+
+    session_factory = get_session_factory()
+    try:
+        async with session_factory() as session:
+            db_user = await get_user_by_telegram_id(session, callback.from_user.id)
+            if db_user is None:
+                await callback.answer("Сначала /start и регистрация.", show_alert=True)
+                await clear_state_keep_ui(state)
+                return
+            await upsert_daily_entry(
+                session,
+                db_user.id,
+                day_start,
+                day_end,
+                entry_dt,
+                gym=gym_value,
+                set_gym=True,
+            )
+    except Exception:
+        logger.exception(
+            "Не удалось сохранить тренировку telegram_id=%s date=%s",
+            callback.from_user.id,
+            chosen.isoformat(),
+        )
+        await callback.answer("Не удалось сохранить. Попробуйте позже.", show_alert=True)
+        return
+
+    await callback.answer()
+    if msg is not None:
+        await _track_day_message(state, msg.message_id)
+        gym_label = "была" if gym_value else "не было"
+        await _answer_tracked(
+            msg,
+            state,
+            f"Тренировка за {format_date_ru(chosen)}: {gym_label}.",
+        )
+        await _delete_prompt_message(msg)
+        await _offer_metric_choice_again(msg, state, chosen)
 
 
 @router.message(StateFilter(DayEntryStates.waiting_weight), F.text)
@@ -1212,72 +1433,13 @@ async def process_timezone(
         f"Часовой пояс сохранён: {format_utc_offset(offset)}.",
     )
     await _delete_prompt_message(msg)
-    await _send_action_choice(
+    await _send_quick_dates(
         bot=msg.bot,
         chat_id=msg.chat.id,
         state=state,
+        db_user=updated,
+        offset_minutes=offset,
     )
-
-
-@router.callback_query(StateFilter(DayEntryStates.waiting_date_menu), DayDateMenuCb.filter())
-@beartype
-async def process_date_menu(
-    callback: CallbackQuery,
-    callback_data: DayDateMenuCb,
-    state: FSMContext,
-) -> None:
-    """Обработать вчера / сегодня / другая дата."""
-    data = await state.get_data()
-    raw_offset = data.get(_UTC_OFFSET_KEY)
-    if not isinstance(raw_offset, int) or isinstance(raw_offset, bool):
-        db_user = await _load_registered_user(callback.from_user.id)
-        if db_user is None or db_user.utc_offset_minutes is None:
-            await callback.answer(
-                "Сначала выберите часовой пояс (/add_date или /reset).",
-                show_alert=True,
-            )
-            await clear_state_keep_ui(state)
-            return
-        raw_offset = db_user.utc_offset_minutes
-        await state.update_data({_UTC_OFFSET_KEY: raw_offset})
-
-    offset = raw_offset
-    action = callback_data.action
-    msg = _callback_message(callback)
-
-    if action == "yesterday":
-        await _finish_date_selection(
-            callback=callback,
-            state=state,
-            offset_minutes=offset,
-            chosen=local_yesterday(offset),
-        )
-        return
-
-    if action == "today":
-        await _finish_date_selection(
-            callback=callback,
-            state=state,
-            offset_minutes=offset,
-            chosen=local_today(offset),
-        )
-        return
-
-    if action == "other":
-        await state.set_state(DayEntryStates.waiting_custom_year)
-        await callback.answer()
-        if msg is not None:
-            await _track_day_message(state, msg.message_id)
-            await _answer_tracked(
-                msg,
-                state,
-                f"{custom_date_progress(None, None)}\nВыберите год:",
-                reply_markup=year_inline_keyboard(_custom_years(offset)),
-            )
-            await _delete_prompt_message(msg)
-        return
-
-    await callback.answer("Неизвестный вариант.", show_alert=True)
 
 
 @router.callback_query(StateFilter(DayEntryStates.waiting_custom_year), DayYearCb.filter())
@@ -1399,11 +1561,11 @@ async def day_entry_unexpected_message(message: Message, state: FSMContext) -> N
     if current == DayEntryStates.waiting_timezone.state:
         await message.answer("Выберите часовой пояс кнопкой под сообщением бота.")
         return
-    if current == DayEntryStates.waiting_action_choice.state:
-        await message.answer("Выберите кнопкой: создать запись или изменить норму обмена.")
+    if current == DayEntryStates.waiting_quick_dates.state:
+        await message.answer("Выберите день кнопкой или «другую запись».")
         return
-    if current == DayEntryStates.waiting_date_menu.state:
-        await message.answer("Выберите дату кнопкой: вчера, сегодня или другая дата.")
+    if current == DayEntryStates.waiting_edit_data_menu.state:
+        await message.answer("Выберите кнопкой, что изменить.")
         return
     if current in {
         DayEntryStates.waiting_custom_year.state,
@@ -1413,13 +1575,16 @@ async def day_entry_unexpected_message(message: Message, state: FSMContext) -> N
         await message.answer("Продолжите выбор даты кнопками (год → месяц → день).")
         return
     if current == DayEntryStates.waiting_metric_choice.state:
-        await message.answer("Выберите кнопкой: Вес, Б Ж У или «В личный кабинет» (если есть).")
+        await message.answer("Выберите кнопкой: Вес, Б Ж У, Тренировка или «В личный кабинет».")
         return
     if current == DayEntryStates.waiting_weight.state:
         await message.answer(_WEIGHT_ERROR)
         return
     if current == DayEntryStates.waiting_macros.state:
         await message.answer(_MACROS_ERROR)
+        return
+    if current == DayEntryStates.waiting_gym.state:
+        await message.answer("Отметьте тренировку кнопкой: «Была» или «Не было».")
         return
     if current == DayEntryStates.waiting_target_reason.state:
         await message.answer(_TARGET_REASON_HELP)

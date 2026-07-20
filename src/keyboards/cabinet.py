@@ -42,7 +42,7 @@ _STATUS_EMOJI: dict[DayFillStatus, str] = {
 class CabinetCb(CallbackData, prefix="cab"):
     """Callback кнопок личного кабинета."""
 
-    action: str  # "add_entry" | "stats" | "bonus" | "subscription"
+    action: str  # "add_entry" | "edit_data" | "subscription"
 
 
 @beartype
@@ -166,14 +166,8 @@ def cabinet_inline_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="📊 Моя статистика",
-                    callback_data=CabinetCb(action="stats").pack(),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🤝 Бонус за друга",
-                    callback_data=CabinetCb(action="bonus").pack(),
+                    text="✏️ Изменить данные",
+                    callback_data=CabinetCb(action="edit_data").pack(),
                 )
             ],
             [

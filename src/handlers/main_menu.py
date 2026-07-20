@@ -10,7 +10,7 @@ from beartype import beartype
 
 from src.db.repository import get_user_by_telegram_id
 from src.db.session import get_session_factory
-from src.handlers.day_entry import begin_day_setup
+from src.handlers.day_entry import begin_day_setup, begin_edit_data_menu
 from src.keyboards.cabinet import CabinetCb, publish_cabinet_card
 from src.keyboards.main_menu import (
     BTN_ABOUT,
@@ -79,8 +79,6 @@ _ABOUT_TEXT = (
 )
 
 _CABINET_STUB_TITLES: dict[str, str] = {
-    "stats": "Моя статистика",
-    "bonus": "Бонус за друга",
     "subscription": "Управление подпиской",
 }
 
@@ -190,6 +188,23 @@ async def cabinet_add_entry(callback: CallbackQuery, state: FSMContext) -> None:
         chat_id=msg.chat.id,
         state=state,
         db_user=user,
+    )
+
+
+@router.callback_query(CabinetCb.filter(F.action == "edit_data"))
+@beartype
+async def cabinet_edit_data(callback: CallbackQuery, state: FSMContext) -> None:
+    """Из ЛК открыть подменю «Изменить данные»."""
+    msg = callback.message
+    if not isinstance(msg, Message) or msg.bot is None:
+        await callback.answer("Сообщение недоступно.", show_alert=True)
+        return
+
+    await callback.answer()
+    await begin_edit_data_menu(
+        bot=msg.bot,
+        chat_id=msg.chat.id,
+        state=state,
     )
 
 

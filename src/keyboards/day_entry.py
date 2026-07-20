@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import calendar
+from dataclasses import dataclass
+from datetime import date, timedelta
 
+from aiogram.enums import ButtonStyle
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from beartype import beartype
@@ -15,10 +18,10 @@ class DayTzCb(CallbackData, prefix="day_tz"):
     offset_min: int
 
 
-class DayDateMenuCb(CallbackData, prefix="day_menu"):
-    """Callback меню даты: yesterday / today / other."""
+class DayQuickDateCb(CallbackData, prefix="day_qd"):
+    """Быстрый выбор даты: day_offset 0=сегодня … 4=сегодня−4; -1=другая запись."""
 
-    action: str
+    day_offset: int
 
 
 class DayYearCb(CallbackData, prefix="day_year"):
@@ -40,15 +43,30 @@ class DayDayCb(CallbackData, prefix="day_day"):
 
 
 class DayMetricCb(CallbackData, prefix="day_metric"):
-    """Callback выбора типа записи: weight | macros."""
+    """Callback выбора типа записи: weight | macros | gym | cabinet."""
 
     action: str
 
 
-class DayActionCb(CallbackData, prefix="day_action"):
-    """Выбор после ЛК: create_entry | change_target."""
+class DayGymCb(CallbackData, prefix="day_gym"):
+    """Отметка тренировки: was=1 была, was=0 не было."""
+
+    was: int
+
+
+class EditDataCb(CallbackData, prefix="edit_data"):
+    """Подменю «Изменить данные»: target | profile."""
 
     action: str
+
+
+@dataclass(frozen=True, slots=True)
+class DayFieldFlags:
+    """Заполненность трёх полей дневной записи."""
+
+    has_weight: bool
+    has_macros: bool
+    has_gym: bool
 
 
 _MONTH_LABELS_RU: tuple[str, ...] = (
@@ -65,6 +83,40 @@ _MONTH_LABELS_RU: tuple[str, ...] = (
     "Ноя",
     "Дек",
 )
+
+
+@beartype
+def _mark(filled: bool) -> str:
+    """Галочка: заполнено / пусто."""
+    return "✅" if filled else "❌"
+
+
+@beartype
+def _button_style_for_flags(flags: DayFieldFlags) -> ButtonStyle:
+    """Цвет кнопки даты: все заполнены / частично / пусто."""
+    filled_count = int(flags.has_weight) + int(flags.has_macros) + int(flags.has_gym)
+    if filled_count == 3:
+        return ButtonStyle.SUCCESS
+    if filled_count == 0:
+        return ButtonStyle.DANGER
+    return ButtonStyle.PRIMARY
+
+
+@beartype
+def _quick_date_button_text(day: date, day_offset: int, flags: DayFieldFlags) -> str:
+    """Текст кнопки быстрой даты с галочками Вес/БЖУ/Тренировка."""
+    dm = day.strftime("%d.%m")
+    if day_offset == 0:
+        prefix = f"Сегодня({dm})"
+    elif day_offset == 1:
+        prefix = f"Вчера({dm})"
+    else:
+        prefix = f"({dm})"
+    return (
+        f"{prefix}: Вес{_mark(flags.has_weight)} "
+        f"БЖУ{_mark(flags.has_macros)} "
+        f"Тренировка{_mark(flags.has_gym)}"
+    )
 
 
 @beartype
@@ -88,47 +140,52 @@ def timezone_inline_keyboard() -> InlineKeyboardMarkup:
 
 
 @beartype
-def entry_action_inline_keyboard() -> InlineKeyboardMarkup:
-    """Создать запись или изменить норму основного обмена."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def quick_dates_inline_keyboard(
+    today: date,
+    flags_by_offset: list[DayFieldFlags],
+) -> InlineKeyboardMarkup:
+    """Пять цветных дат (сегодня…−4) + «другая запись»."""
+    if len(flags_by_offset) != 5:
+        raise ValueError(f"Ожидалось 5 статусов, получено {len(flags_by_offset)}")
+    rows: list[list[InlineKeyboardButton]] = []
+    for day_offset in range(5):
+        day = today - timedelta(days=day_offset)
+        flags = flags_by_offset[day_offset]
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="📝 Создать запись",
-                    callback_data=DayActionCb(action="create_entry").pack(),
+                    text=_quick_date_button_text(day, day_offset, flags),
+                    callback_data=DayQuickDateCb(day_offset=day_offset).pack(),
+                    style=_button_style_for_flags(flags),
                 )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔥 Изменить значение основного обмена",
-                    callback_data=DayActionCb(action="change_target").pack(),
-                )
-            ],
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="📅 Добавить/изменить другую запись",
+                callback_data=DayQuickDateCb(day_offset=-1).pack(),
+            )
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @beartype
-def date_menu_inline_keyboard() -> InlineKeyboardMarkup:
-    """Три варианта: вчера / сегодня / другая дата."""
+def edit_data_inline_keyboard() -> InlineKeyboardMarkup:
+    """Подменю ЛК «Изменить данные»."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Запись на вчера",
-                    callback_data=DayDateMenuCb(action="yesterday").pack(),
+                    text="🔥 Изменить значение основного обмена",
+                    callback_data=EditDataCb(action="target").pack(),
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="Запись на сегодня",
-                    callback_data=DayDateMenuCb(action="today").pack(),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Другая дата",
-                    callback_data=DayDateMenuCb(action="other").pack(),
+                    text="👤 Изменить личные данные",
+                    callback_data=EditDataCb(action="profile").pack(),
                 )
             ],
         ]
@@ -193,40 +250,52 @@ def day_inline_keyboard(year: int, month: int) -> InlineKeyboardMarkup:
 
 
 @beartype
-def metric_choice_inline_keyboard(*, show_back_to_cabinet: bool) -> InlineKeyboardMarkup:
-    """Кнопки: вес / БЖУ; «В личный кабинет» — только если за день уже есть данные."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text="⚖️ Вес",
-                callback_data=DayMetricCb(action="weight").pack(),
-            ),
-            InlineKeyboardButton(
-                text="🍽 Б Ж У",
-                callback_data=DayMetricCb(action="macros").pack(),
-            ),
-        ]
-    ]
-    if show_back_to_cabinet:
-        rows.append(
+def metric_choice_inline_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки: вес / БЖУ / тренировка / выход в ЛК."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚖️ Вес",
+                    callback_data=DayMetricCb(action="weight").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🍽 Б Ж У",
+                    callback_data=DayMetricCb(action="macros").pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏋️ Тренировка",
+                    callback_data=DayMetricCb(action="gym").pack(),
+                )
+            ],
             [
                 InlineKeyboardButton(
                     text="👤 В личный кабинет",
                     callback_data=DayMetricCb(action="cabinet").pack(),
                 )
-            ]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+            ],
+        ]
+    )
 
 
 @beartype
-def date_menu_prompt(today_label: str, yesterday_label: str) -> str:
-    """Текст перед меню выбора даты."""
-    return (
-        "За какой день заполняем запись?\n\n"
-        f"Сегодня у вас: {today_label}\n"
-        f"Вчера: {yesterday_label}\n\n"
-        "Выберите вариант кнопкой:"
+def gym_choice_inline_keyboard() -> InlineKeyboardMarkup:
+    """Была тренировка или нет."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Была",
+                    callback_data=DayGymCb(was=1).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="❌ Не было",
+                    callback_data=DayGymCb(was=0).pack(),
+                ),
+            ]
+        ]
     )
 
 
@@ -237,7 +306,6 @@ def custom_date_progress(year: int | None, month: int | None) -> str:
     if year is not None:
         parts.append(f"год {year}")
     if month is not None and year is not None:
-        # month 1..12 → подпись
         parts.append(_MONTH_LABELS_RU[month - 1])
     chosen = ", ".join(parts) if parts else "пока ничего"
     return f"Конструктор даты (выбрано: {chosen})."
