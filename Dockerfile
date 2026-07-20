@@ -1,5 +1,5 @@
-# Bothost монтирует исходники Git поверх /app при запуске.
-# Поэтому пакеты ставим в системный site-packages, а не в /app/.venv.
+# Bothost при запуске монтирует Git в /app — пакеты нельзя держать в /app/.venv.
+# pip ставит их в системный site-packages (/usr/local/...), они переживают mount.
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -13,5 +13,6 @@ RUN mkdir -p /app/data && chmod 777 /app/data
 
 ENV PYTHONPATH=/app
 ENV DATA_DIR=/app/data
+ENV PYTHONUNBUFFERED=1
 
-CMD ["python", "-m", "src.main"]
+CMD ["python", "main.py"]
